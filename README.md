@@ -66,7 +66,7 @@ git pull
 
 ## 使用
 
-面板左侧是便签库，右侧分「发送 / 报文 / 历史」三页，下方还有「系统 / 项目 / 设置」。
+面板左侧是「便签 / 系统 / 项目 / 设置」四个页签，右侧常驻「发送 / 报文 / 历史」三页。
 
 | 位置 | 页面 | 能做什么 |
 | --- | --- | --- |
@@ -74,9 +74,9 @@ git pull
 | 右栏 | 发送 | 看这一轮会装成什么：系统提示词逐段、工具、输入、指令、技能、记忆、运行时 |
 | 右栏 | 报文 | 按实发顺序看完整纯文本请求，一键复制 |
 | 右栏 | 历史 | 按轮次回看真实请求里压了什么 |
-| 右栏 | 系统 | 管理系统提示词段、AGENTS.md 标签、工具声明 |
-| 右栏 | 项目 | 项目便签、代码引用、项目 AGENTS.md |
-| 右栏 | 设置 | 高亮缓动、上游探测 |
+| 左栏 | 系统 | 管理系统提示词段、AGENTS.md 标签、工具声明 |
+| 左栏 | 项目 | 项目便签、代码引用、项目 AGENTS.md |
+| 左栏 | 设置 | 高亮缓动、上游探测 |
 
 ### 便签与预设
 
@@ -157,7 +157,7 @@ git pull
 
 ## 数据与安全
 
-- 数据目录：`$DSH_HOME/plastic-memories/`，包含 `memories.json`、`sources.json`、`ledger.json`、`labels.json`、`probe.json` 等。
+- 数据目录：`$DSH_HOME/plastic-memories/`（未设置 `DSH_HOME` 时是 `~/.dsh/plastic-memories/`），包含 `memories.json`、`sources.json`、`ledger.json`、`labels.json`、`probe.json` 等。
 - 项目数据：工作区内的 `.plame/config.json` 与 `.plame/notes.json`。
 - 不上传便签，不做使用统计，不包含遥测。
 - 项目文件写入带路径 containment 检查，拒绝符号链接与越界路径。
