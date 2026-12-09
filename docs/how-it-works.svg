@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="deepseek-plastic-memories 工作方式">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0f1e"/>
+      <stop offset="1" stop-color="#101a31"/>
+    </linearGradient>
+    <linearGradient id="line2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6ea8ff"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <filter id="shadow2" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="560" fill="url(#bg2)"/>
+  <g stroke="#4d6ea8" stroke-opacity="0.1">
+    <path d="M0 70H1200M0 140H1200M0 210H1200M0 280H1200M0 350H1200M0 420H1200M0 490H1200"/>
+  </g>
+
+  <text x="48" y="52" fill="#dbe7ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="24" font-weight="700">一轮请求是怎么装出来的</text>
+  <text x="48" y="80" fill="#7287ad" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14">plastic-memories 只做运行期替换与透视，不改内核、插件或 profile 文件。</text>
+
+  <g filter="url(#shadow2)">
+    <rect x="48" y="118" width="248" height="368" rx="20" fill="#121c33" stroke="#2a3d66"/>
+    <text x="72" y="152" fill="#8fa6cf" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" letter-spacing="1.2">MEMORY PRESET</text>
+    <text x="72" y="182" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="19" font-weight="700">便签库</text>
+
+    <rect x="72" y="202" width="200" height="52" rx="12" fill="#1a2a4a" stroke="#33507f"/>
+    <rect x="84" y="214" width="42" height="18" rx="9" fill="#2c4a7d"/>
+    <text x="92" y="227" fill="#a8c3f5" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10">前缀</text>
+    <text x="84" y="246" fill="#dbe7ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">用户偏好 · 项目约定</text>
+
+    <rect x="72" y="264" width="200" height="52" rx="12" fill="#1a2a4a" stroke="#33507f"/>
+    <rect x="84" y="276" width="42" height="18" rx="9" fill="#3b3470"/>
+    <text x="92" y="289" fill="#c9b8ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10">后缀</text>
+    <text x="84" y="308" fill="#dbe7ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">输出格式 · 检查清单</text>
+
+    <rect x="72" y="326" width="200" height="52" rx="12" fill="#16233f" stroke="#2a3d66" stroke-dasharray="4 5"/>
+    <text x="84" y="348" fill="#9fb3d8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">项目便签 · 代码引用</text>
+    <text x="84" y="366" fill="#667da6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">默认关闭，按工作区开启</text>
+
+    <rect x="72" y="396" width="200" height="64" rx="12" fill="#0e1830" stroke="#3d64a8"/>
+    <text x="84" y="419" fill="#8fa6cf" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">空输入时</text>
+    <text x="84" y="441" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">直接拼出本轮用户输入</text>
+  </g>
+
+  <g filter="url(#shadow2)">
+    <rect x="392" y="118" width="336" height="368" rx="20" fill="#111a30" stroke="#315083"/>
+    <text x="416" y="152" fill="#8fa6cf" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" letter-spacing="1.2">DSH REQUEST</text>
+    <text x="416" y="182" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="19" font-weight="700">装配顺序</text>
+
+    <g font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">
+      <rect x="416" y="202" width="288" height="34" rx="9" fill="#172542" stroke="#2b4067"/>
+      <text x="430" y="223" fill="#c9d7f2">系统提示词 · 逐段</text>
+      <rect x="416" y="244" width="288" height="34" rx="9" fill="#172542" stroke="#2b4067"/>
+      <text x="430" y="265" fill="#c9d7f2">工具声明</text>
+      <rect x="416" y="286" width="288" height="34" rx="9" fill="#172542" stroke="#2b4067"/>
+      <text x="430" y="307" fill="#c9d7f2">历史消息</text>
+      <rect x="416" y="328" width="288" height="34" rx="9" fill="#172542" stroke="#2b4067"/>
+      <text x="430" y="349" fill="#c9d7f2">AGENTS.md · 技能目录</text>
+      <rect x="416" y="370" width="288" height="34" rx="9" fill="#172542" stroke="#2b4067"/>
+      <text x="430" y="391" fill="#c9d7f2">项目记忆载荷</text>
+      <rect x="416" y="412" width="288" height="44" rx="9" fill="#1c3157" stroke="#5b8bd9"/>
+      <text x="430" y="431" fill="#eaf2ff" font-weight="700">当前用户输入</text>
+      <text x="430" y="447" fill="#9db8e6">前缀 + 草稿 + 后缀</text>
+    </g>
+  </g>
+
+  <g filter="url(#shadow2)">
+    <rect x="784" y="118" width="368" height="368" rx="20" fill="#0f1930" stroke="#3b5a91"/>
+    <text x="808" y="152" fill="#8fa6cf" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" letter-spacing="1.2">INSPECT · PREVIEW · WIRE</text>
+    <text x="808" y="182" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="19" font-weight="700">发送之前就能看见</text>
+
+    <rect x="808" y="202" width="320" height="64" rx="12" fill="#14213c" stroke="#2d4879"/>
+    <text x="822" y="226" fill="#a9bce6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">SEND PREVIEW</text>
+    <text x="822" y="250" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="700">仅便签 · 输入框为空</text>
+
+    <rect x="808" y="278" width="320" height="64" rx="12" fill="#14213c" stroke="#2d4879"/>
+    <text x="822" y="302" fill="#a9bce6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">WIRE VIEW</text>
+    <text x="822" y="326" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="700">按实发顺序的完整报文</text>
+
+    <rect x="808" y="354" width="320" height="64" rx="12" fill="#14213c" stroke="#2d4879"/>
+    <text x="822" y="378" fill="#a9bce6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">HOVER</text>
+    <text x="822" y="402" fill="#f0f5ff" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="700">点亮命中的那一段</text>
+
+    <rect x="808" y="430" width="320" height="30" rx="9" fill="#0d1830" stroke="#2a3d66"/>
+    <text x="822" y="450" fill="#7f92b8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">只读拼装 · 不改会话 · 不落库</text>
+  </g>
+
+  <g stroke="url(#line2)" stroke-width="2" fill="none">
+    <path d="M296 300H380"/>
+    <path d="M728 300H772"/>
+  </g>
+  <path d="M380 300l-10-6v12z" fill="#7fa9ff"/>
+  <path d="M772 300l-10-6v12z" fill="#9d8cff"/>
+
+  <text x="600" y="536" text-anchor="middle" fill="#5f7499" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">设置与提示词开关都在本地；不上传便签，不采集使用数据</text>
+</svg>

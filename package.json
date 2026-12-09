@@ -1,0 +1,44 @@
+{
+  "name": "deepseek-plastic-memories",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 的便签式记忆插件：记忆预设、系统 / 项目上下文透视、完整报文与发送前预演。",
+  "license": "Apache-2.0",
+  "author": "h897105167",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/h897105167/deepseek-plastic-memories.git"
+  },
+  "homepage": "https://github.com/h897105167/deepseek-plastic-memories#readme",
+  "bugs": {
+    "url": "https://github.com/h897105167/deepseek-plastic-memories/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "memory",
+    "notes",
+    "context",
+    "plastic-memories"
+  ],
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "test": "node --test \"test/**/*.test.mjs\""
+  }
+}
