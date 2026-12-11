@@ -175,7 +175,7 @@ test('the child is disposed once the run ends, success or failure', async () => 
 })
 
 test('a project-targeted generation never writes the global library', async () => {
-  const rec = recorder({ reply: '{"notes":[{"title":"项目边界","body":"只读"}]}' })
+  const rec = recorder({ reply: '{"notes":[{"title":"项目边界","body":"只读","reason":"共享配置","refs":[{"path":"app.js","line":1}]}]}' })
   const state = emptyState({ now: 1 })
   const before = state.notes.length
   const written = []

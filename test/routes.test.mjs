@@ -12,18 +12,32 @@ import { join } from 'node:path'
 
 import * as spec from '../index.mjs'
 import { revisionOf } from '../lib/store.mjs'
+import { emptyConfig } from '../lib/project.mjs'
 
-/** 一个假宿主：记录插件注册的路由，并提供唯一的活跃会话供面板解析工作区。 */
-async function startHost({ home = null, events = [], skills = null, cwd = 'C:/w', ...config } = {}) {
+const liveHosts = new Set()
+test.afterEach(async () => {
+  await Promise.all([...liveHosts].map(stop => stop()))
+})
+
+/** 一个假宿主：记录插件注册的路由，并提供活跃会话供面板解析工作区。 */
+async function startHost({ home = null, events = [], skills = null, cwd = 'C:/w', createChild, additionalAgents = [], ...config } = {}) {
   const reuse = home !== null
   home ??= await mkdtemp(join(tmpdir(), 'pm-routes-'))
   const routes = new Map()
   const listeners = new Map()
   const toolDefs = new Map()
+  const disposers = new Set()
+  const own = (dispose) => {
+    if (typeof dispose !== 'function') return () => {}
+    const release = () => { if (disposers.delete(release)) return dispose() }
+    disposers.add(release)
+    return release
+  }
   const agent = { session: { id: 's1', meta: { cwd }, snapshotEvents: () => events } }
+  const agents = [agent, ...additionalAgents]
   const services = {
     webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
-    agents: { list: () => [agent], get: (id) => (id === 's1' ? agent : undefined) },
+    agents: { list: () => agents, get: (id) => agents.find(a => a.session.id === id) },
     tools: { register(def) { toolDefs.set(def.name, def); return () => toolDefs.delete(def.name) } },
   }
   // 技能目录只在给了宿主技能服务时才有：没有就如实回报没有，别拿空目录冒充。
@@ -31,28 +45,86 @@ async function startHost({ home = null, events = [], skills = null, cwd = 'C:/w'
   const ctx = {
     logger: { warn() {}, info() {} },
     agents: services.agents,
+    ...(createChild ? { agentPresets: { register: () => () => {} } } : {}),
     ...skills === null ? {} : { skills },
-    effect(fn) { const off = fn(); return typeof off === 'function' ? off : () => {} },
+    effect(fn) { return own(fn()) },
     on(name, handler) { listeners.set(name, handler); return () => listeners.delete(name) },
     emit() {},
     inject(names, callback) {
       if (!names.every((name) => services[name] !== undefined)) return () => {}
       const child = Object.create(ctx)
       for (const name of names) child[name] = services[name]
-      const off = callback(child)
-      return typeof off === 'function' ? off : () => {}
+      return own(callback(child))
     },
   }
+  if (createChild) services.agents.create = createChild
   const dataDir = join(home, 'plastic-memories')
+  const stop = async () => {
+    if (!liveHosts.delete(stop)) return
+    try {
+      for (const release of [...disposers].reverse()) await release()
+    } finally {
+      if (!reuse) await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  }
+  liveHosts.add(stop)
   await spec.apply(ctx, { dataDir, autoGenerate: false, persistLedger: false, ...config })
   const file = join(dataDir, 'memories.json')
   return {
-    home, file,
+    home, file, agent,
     call: (path, body, query = '') => invoke(routes.get(path), body, query),
     tool: (name) => toolDefs.get(name),
     /** 直接触发宿主事件：透视靠 system-prompt/assemble 的 waterfall 采快照。 */
     fire: (name, ...args) => listeners.get(name)?.(...args),
-    stop: () => (reuse ? Promise.resolve() : rm(home, { recursive: true, force: true })),
+    stop,
+  }
+}
+
+/** Mimic only the host's durable admission boundary; no network or model is used. */
+async function stepOf(host, events, turn, step = 1, options = {}) {
+  const agent = options.agent ?? host.agent
+  const signal = options.signal ?? new AbortController().signal
+  if (step === 1) events.push({ type: 'turn/start', data: { turn } })
+  const decision = await host.fire('agent/pre-step', { agent, turn, step, signal }, () => ({ kind: 'enter', messages: options.messages ?? [] }))
+  options.capture?.(decision.messages)
+  if (options.commit !== false) for (const message of decision.messages) events.push({ type: 'user/message', data: message })
+  return decision.messages.filter(m => m.source?.kind === 'plastic-memory')
+}
+
+function respond(events, turn, text, finish = 'stop') {
+  events.push({ type: 'assistant/message', data: { turn, step: 1, message: { content: [{ type: 'text', text }] },
+    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: finish } } }] } })
+}
+
+async function endTurnOf(host, events, turn) {
+  const event = { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } }
+  events.push(event)
+  await host.fire('session/event', host.agent.session, event)
+}
+
+function projectNoteOf(host, session, subAction, body) {
+  return host.call('/plastic-memories/project', { session, action: 'note', subAction, ...body })
+}
+
+async function previewMemoryOf(host, session = 's1') {
+  const { status, json } = await host.call('/plastic-memories/prompt/wire', { session, mode: 'preview', draft: '下一轮输入' })
+  assert.equal(status, 200, JSON.stringify(json))
+  assert.equal(json.ok, true)
+  assert.equal(json.mode, 'preview')
+  return json.segments.filter(s => s.key === 'plastic-memory').map(s => s.text).join('\n\n')
+}
+
+function admittedMemoryOf(messages) {
+  return messages.filter(m => m.source?.kind === 'plastic-memory').flatMap(m => m.content.map(b => b.text)).join('\n\n')
+}
+
+function assertCurrentGoal(text, goal, excluded = []) {
+  const header = goal ? `当前目标：${goal.title}（${goal.id} v${goal.version}）` : ''
+  assert.deepEqual(text.split('\n').filter(line => line.startsWith('当前目标：')), goal ? [header] : [])
+  if (goal) assert.ok(text.includes(`${header}\n${goal.body}\n验收：${goal.criteria}`), '完整正文和验收条件与目标版本一致')
+  for (const old of excluded) {
+    assert.ok(!text.includes(old.body), '不能投递其他目标的正文：' + old.title)
+    if (old.criteria) assert.ok(!text.includes(old.criteria), '不能投递其他目标的验收条件：' + old.title)
   }
 }
 
@@ -90,6 +162,12 @@ async function create(host, title, body = title) {
   const { status, json } = await host.call('/plastic-memories/note', { action: 'create', title, body, policy: 'prefix' })
   assert.equal(status, 200, 'create succeeds')
   return json.note
+}
+
+/** 打开项目记忆开关：项目便签只在开关打开时注入。 */
+async function enableProjectMemory(host, session = 's1') {
+  const { status, json } = await host.call('/plastic-memories/project', { session, action: 'settings', retroEnabled: true })
+  assert.equal(status, 200, JSON.stringify(json))
 }
 
 const move = (host, note, target, targetKind, side, revision) => host.call('/plastic-memories/move', {
@@ -825,6 +903,7 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
     try {
       const on = await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })
       assert.equal(on.status, 200)
+      await enableProjectMemory(host)
 
       // 项目页要能发现子目录里的 AGENTS.md，而不只是当前工作目录的祖先链。
       await writeFile(join(root, 'AGENTS.md'), '# 根\n\n用 pnpm。\n', 'utf8')
@@ -870,14 +949,29 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
       assert.equal(drifted.status, 200)
       assert.equal(drifted.json.snippet.line, 3)
       assert.equal(drifted.json.snippet.relocated, true)
+      const wrongAnchor = await host.call('/plastic-memories/project', {
+        session: 's1', action: 'snippet', path: 'src/app.js', line: 2,
+        revision: got.json.snippet.revision, snippet: 'export const b = 2',
+      })
+      assert.match(wrongAnchor.json.message, /原文不符/, '即使版本匹配也不能信任与原文不符的位置')
+
+      const createConstraint = (details) => host.call('/plastic-memories/project', {
+        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '引用测试',
+        body: '不要把便签标记挪到导出语句之后', reason: '查找标记时会丢掉对应声明', ...details,
+      })
+      const noRef = await createConstraint({})
+      assert.equal(noRef.status, 200, '引用是可选的，没有代码位置也能保存约束')
+      assert.deepEqual(noRef.json.notes.at(-1).refs, [])
+      assert.equal(noRef.json.notes.at(-1).reason, '查找标记时会丢掉对应声明')
+      const refs = [{ path: 'src/app.js', line: 2 }]
+      assert.match((await createConstraint({ refs, reason: '  ' })).json.message, /原因/)
+      assert.match((await createConstraint({ refs, body: '  ' })).json.message, /正文/)
 
       // 引用补丁在锁内追加：两次并发追加不能互相覆盖。
-      const created = await host.call('/plastic-memories/project', {
-        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '引用测试', body: '正文',
-      })
+      const created = await createConstraint({ refs })
       assert.equal(created.status, 200)
       const noteId = created.json.notes[created.json.notes.length - 1].id
-      const refA = { path: 'src/app.js', line: 2, revision: got.json.snippet.revision, snippet: '// plame-note:pnote_1' }
+      const refA = created.json.notes.at(-1).refs[0]
       const refB = { path: 'src/app.js', line: 3, revision: got.json.snippet.revision, snippet: 'export const b = 2' }
       const one = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: noteId, refsAdd: [refA],
@@ -893,12 +987,13 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
       assert.equal(saved.json.note.refs.length, 2, '两次追加都要留下')
 
       // 条件替换：旧面板拿着过期版本不能覆盖新结果。
-      const freshRef = Object.assign({}, refA, { revision: 'new-revision' })
+      const freshRef = { path:'src/app.js', line:1 }
       const replaced = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: noteId,
-        refsReplace: [{ from: refA, to: freshRef }],
+        expectedVersion: saved.json.note.version, refsReplace: [{ from: refA, to: freshRef }],
       })
       assert.equal(replaced.status, 200)
+      assert.deepEqual(replaced.json.notes.find(n => n.id === noteId).refs.map(r => r.line), [1, 3])
       const staleReplace = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: noteId,
         refsReplace: [{ from: refA, to: refA }],
@@ -919,7 +1014,8 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
 
       // 正文保存带版本：旧面板不能覆盖新内容，目标删掉后也不能返回成功。
       const versioned = await host.call('/plastic-memories/project', {
-        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '版本测试', body: '一',
+        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '版本测试',
+        body: '不要把 const 声明改成全局属性', reason: '多个调用方共用同一进程', refs: [{ path: 'src/app.js', line: 1 }],
       })
       const versionId = versioned.json.notes[versioned.json.notes.length - 1].id
       const firstRead = await host.call('/plastic-memories/project', {
@@ -928,12 +1024,12 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
       assert.equal(firstRead.json.note.version, 1)
       const accepted = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: versionId,
-        title: '版本测试', body: '二', expectedVersion: 1,
+        title: '版本测试', body: '不要把 const 声明改成可变的全局属性', expectedVersion: 1,
       })
       assert.equal(accepted.status, 200)
       const stale = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: versionId,
-        title: '版本测试', body: '旧稿', expectedVersion: 1,
+        title: '版本测试', body: '不要把 const 声明挪到第二行', expectedVersion: 1,
       })
       assert.notEqual(stale.status, 200, '旧版本必须冲突失败，不能覆盖新正文')
       const deleted = await host.call('/plastic-memories/project', {
@@ -942,17 +1038,19 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
       assert.equal(deleted.status, 200)
       const missing = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: versionId,
-        title: '版本测试', body: '三', expectedVersion: 2,
+        title: '版本测试', body: '不要把 const 声明改成无初始化的绑定', expectedVersion: 2,
       })
       assert.notEqual(missing.status, 200, '已删除的目标不能更新成功')
 
       // 手动新建 / 开关 / 删除：面板上人能维护的那一组动作。
       const blank = await host.call('/plastic-memories/project', {
-        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '   ', body: '正文',
+        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '   ',
+        body: '不要将初始化挪到导出之后', reason: '导出时值还未初始化', refs,
       })
       assert.notEqual(blank.status, 200, '纯空白标题必须拒绝')
       const toggleCreated = await host.call('/plastic-memories/project', {
-        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '开关测试', body: '二',
+        session: 's1', action: 'note', subAction: 'create', kind: 'constraint', title: '开关测试',
+        body: '不要把常量的默认值改成 undefined', reason: '读取方直接使用数值', refs: [{ path: 'src/app.js', line: 1 }],
       })
       const toggleId = toggleCreated.json.notes[toggleCreated.json.notes.length - 1].id
       const offRes = await host.call('/plastic-memories/project', {
@@ -960,13 +1058,19 @@ test('the snippet route reads a line and refuses paths outside the workspace', a
       })
       assert.equal(offRes.status, 200)
       assert.equal(offRes.json.notes.find((note) => note.id === toggleId).enabled, false, '关闭后落盘为停用')
+      const found = await host.call('/plastic-memories/project', { session: 's1', action: 'lookup', path: 'src/app.js', line: 1 })
+      assert.equal(found.json.notes.find(n => n.id === toggleId)?.enabled, false, '停用约束仍可按文件查询')
+      const [injected] = await stepOf(host, [], 1)
+      assert.match(injected.content[0].text, /误改风险：不要把便签标记挪到导出语句之后\n原因：查找标记时会丢掉对应声明/)
+      assert.match(injected.content[0].text, /约束位置：src\/app\.js:1、src\/app\.js:3/)
+      assert.doesNotMatch(injected.content[0].text, /不要把常量的默认值改成 undefined|读取方直接使用数值/, '可查不等于可注入')
       const onRes = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'toggle', id: toggleId, enabled: true,
       })
       assert.equal(onRes.json.notes.find((note) => note.id === toggleId).enabled, true, '再次打开恢复启用')
       const bump = await host.call('/plastic-memories/project', {
         session: 's1', action: 'note', subAction: 'update', id: toggleId,
-        title: '开关测试', body: '三', expectedVersion: 1,
+        title: '开关测试', body: '不要删除常量的数值初始值', expectedVersion: 1,
       })
       assert.equal(bump.status, 200)
       const staleDelete = await host.call('/plastic-memories/project', {
@@ -1043,10 +1147,479 @@ test('snippet relocation needs a unique anchor and can find a line past the new 
   }
 })
 
-test('project_note executes from the tool scope, not the web-route scope', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'pm-project-tool-'))
+test('project goal review requires a committed delivery, clean stop and grounded evidence', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-goal-review-')), events = [], calls = [], disposed = []
+  let mode = 'normal', signalDuringReview, onReview, entered = 0
+  const evidence = 'A 的导出结果与验收样例逐项一致。'
+  const host = await startHost({ cwd: root, events, async createChild(options) {
+    calls.push(options.meta.agentPreset)
+    if (mode !== 'no-setup') options.setup({
+      tools: { restrict: value => assert.deepEqual(value, { allow: [] }), guard: guard => assert.ok(guard({})) },
+      systemPrompt: { section: s => assert.equal(s.complete, true), suppressRuntimeContext() {} },
+    })
+    const reply = { done: true, evidence: mode === 'invented' ? '不存在的结果' : evidence, title: 'B', body: '核对下一批数据', criteria: '逐条匹配' }
+    return { dispose: () => disposed.push(options.sessionId), agent: {
+      session: { id: options.sessionId, snapshotEvents: () => [
+        { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: JSON.stringify(reply) }] } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: mode === 'child-failed' ? 'error' : 'completed' } } },
+      ] },
+      followup(message) {
+        entered++
+        assert.ok(message.content[0].text.includes(evidence))
+        assert.ok(!message.content[0].text.includes('NEVER_FORWARD_THIS'))
+        if (mode === 'abort') signalDuringReview.abort()
+      },
+      async whenIdle() { await onReview?.() },
+    } }
+  } })
   try {
-    const host = await startHost({ cwd: root })
+    const panel = (subAction, input) => host.call('/plastic-memories/project', { session: 's1', action: 'note', subAction, ...input })
+    const all = async () => (await host.call('/plastic-memories/project', { session: 's1', action: 'status' })).json.project.notes
+    await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })
+    await enableProjectMemory(host)
+    const [draft] = (await panel('create', { kind: 'goal', title: 'A', body: '生成数据', criteria: '逐条匹配' })).json.notes
+    const [a] = (await panel('approve', { id: draft.id, expectedVersion: draft.version })).json.notes
+    const stop = (turn, signal) => host.fire('agent/turn-stopping', { agent: host.agent, turn, signal })
+    let turn = 0
+    for (const scenario of ['max-tokens', 'interrupted', 'not-committed', 'explicit-invalid', 'no-setup', 'invented', 'child-failed', 'abort', 'normal']) {
+      mode = scenario; turn++
+      const controller = new AbortController(); signalDuringReview = controller
+      const before = calls.length, sentBefore = entered
+      await stepOf(host, events, turn, 1, { commit: mode !== 'not-committed', signal: controller.signal })
+      respond(events, turn, evidence, mode === 'max-tokens' ? 'max-tokens' : 'stop')
+      events.at(-1).data.message.content.unshift({ type: 'reasoning', text: 'NEVER_FORWARD_THIS' })
+      if (mode === 'interrupted') events.at(-1).data.interrupted = true
+      if (mode === 'explicit-invalid') await assert.rejects(host.tool('project_note').execute({ action:'complete', id:a.id, expectedVersion:a.version, final:true }, { agent: host.agent }), /依据/)
+      // The host has not appended turn/end yet. Duplicate stop notifications must not start a second child.
+      await Promise.all([stop(turn, controller.signal), stop(turn, controller.signal)])
+      const notes = await all()
+      if (['max-tokens','interrupted','not-committed','explicit-invalid'].includes(mode)) assert.equal(calls.length, before)
+      else assert.equal(calls.length, before + 1)
+      if (mode === 'no-setup') assert.equal(entered, sentBefore, 'unisolated child must never receive the transcript')
+      if (mode !== 'normal') { assert.equal(notes.length, 1, mode); assert.equal(notes[0].status, 'active', mode) }
+      else { assert.equal(notes.length, 2); assert.equal(notes[0].evidence, evidence); assert.equal(notes[1].status, 'draft'); assert.equal(notes[1].previousId, a.id) }
+      events.push({ type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+    }
+    assert.ok(calls.every(id => id === 'plastic-memories-goal-review'))
+    assert.equal(disposed.length, calls.length)
+    // While a later review is running, the user can replace the current goal; a late result cannot complete it.
+    const bDraft = (await all())[1]
+    const b = (await panel('approve', { id: bDraft.id, expectedVersion: bDraft.version })).json.notes[1]
+    onReview = async () => {
+      assert.equal((await panel('delete', { id: b.id, expectedVersion: b.version })).status, 200)
+      const c = (await panel('create', { kind:'goal',title:'C',body:'人工新目标',criteria:'人工验收' })).json.notes.at(-1)
+      assert.equal((await panel('approve', { id:c.id,expectedVersion:c.version })).status, 200)
+    }
+    await stepOf(host, events, ++turn); respond(events, turn, evidence); await stop(turn, new AbortController().signal)
+    assert.equal((await all()).filter(n => n.status === 'active').map(n => n.title).join(), 'C')
+    assert.equal((await all()).some(n => n.previousId === b.id), false)
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('retro mode injects project notes every turn and writes bounded drafts for review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-goal-retro-')), events = []
+  const evidence = 'A 的导出结果与验收样例逐项一致。'
+  let reviews = 0
+  await writeFile(join(root, 'app.js'), 'export const a = 1\n', 'utf8')
+  const host = await startHost({ cwd: root, events, async createChild(options) {
+    reviews += 1
+    options.setup({
+      tools: { restrict: value => assert.deepEqual(value, { allow: [] }), guard: guard => assert.ok(guard({})) },
+      systemPrompt: { section: s => assert.equal(s.complete, true), suppressRuntimeContext() {} },
+    })
+    const reply = {
+      done: true, evidence,
+      goals: [
+        { title: 'B', body: '核对下一批数据', criteria: '逐条匹配' },
+        { title: 'C', body: '整理第二批样本', criteria: '索引完整' },
+        { title: 'B', body: '核对下一批数据', criteria: '不应写入' },
+      ],
+      constraints: [
+        { title: '约束X', body: '不要把导出顺序改掉', reason: '调用方按顺序读取', refs: [{ path: 'app.js', line: 1 }] },
+        { title: '约束Y', body: '不要吞掉错误', reason: '否则排障没有线索' },
+        { title: '约束X', body: '同批重复标题', reason: '不应写入' },
+      ],
+    }
+    return { dispose() {}, agent: {
+      session: { id: options.sessionId, snapshotEvents: () => [
+        { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: JSON.stringify(reply) }] } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ] },
+      followup(message) {
+        assert.ok(message.content[0].text.includes(evidence), '复盘提示要带本轮结果')
+        assert.ok(message.content[0].text.includes('约束C0'), '复盘提示要带已批准约束')
+        assert.ok(message.content[0].text.includes('A'), '复盘提示要带当前目标')
+      },
+      async whenIdle() {},
+    } }
+  } })
+  try {
+    const panel = (subAction, input) => host.call('/plastic-memories/project', { session: 's1', action: 'note', subAction, ...input })
+    const all = async () => (await host.call('/plastic-memories/project', { session: 's1', action: 'status' })).json.project.notes
+    await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'settings', retroEnabled: true })).status, 200)
+    const created = await panel('create', { kind: 'goal', title: 'A', body: '生成数据', criteria: '逐条匹配' })
+    assert.equal(created.status, 200, JSON.stringify(created.json))
+    const [draft] = created.json.notes
+    const [a] = (await panel('approve', { id: draft.id, expectedVersion: draft.version })).json.notes
+    const c0 = (await panel('create', { kind: 'constraint', title: '约束C0', body: '不要改导出顺序', reason: '调用方按顺序读取' })).json.notes.at(-1)
+
+    const memory = admittedMemoryOf(await stepOf(host, events, 1, 1))
+    assert.match(memory, /以下是本项目已批准的约束与当前目标/)
+    assert.match(memory, /请先遵循这些约束/)
+    assert.ok(memory.includes(c0.body), memory)
+    assert.ok(memory.includes('当前目标：A'))
+    respond(events, 1, evidence)
+    const stop = (turn, signal) => host.fire('agent/turn-stopping', { agent: host.agent, turn, signal })
+    await Promise.all([stop(1), stop(1)])
+    assert.equal(reviews, 1, '同一轮只能复盘一次')
+
+    const notes = await all()
+    const done = notes.find(n => n.id === a.id)
+    assert.equal(done.status, 'done')
+    assert.equal(done.evidence, evidence)
+    const goals = notes.filter(n => n.kind === 'goal' && n.status === 'draft')
+    assert.deepEqual(goals.map(n => n.title), ['B', 'C'], '最多三条，重复标题跳过')
+    assert.ok(goals.every(n => n.previousId === a.id), '新目标挂在刚完成的目标下')
+    const constraints = notes.filter(n => n.kind === 'constraint' && n.status === 'draft')
+    assert.deepEqual(constraints.map(n => n.title), ['约束X', '约束Y'], '同批重复标题跳过')
+    assert.deepEqual(constraints[0].refs.map(r => [r.path, r.line]), [['app.js', 1]], '可选引用仍要校验并保存')
+    assert.deepEqual(constraints[1].refs, [], '没有引用也能落盘')
+
+    const before = await previewMemoryOf(host)
+    assert.ok(!before.includes('不要把导出顺序改掉'), '待审约束不能进入注入')
+    assert.ok(!before.includes('当前目标：B'), '待审目标不能进入注入')
+    assert.match(before, /当前没有已批准的目标/)
+
+    const b = (await panel('approve', { id: goals[0].id, expectedVersion: goals[0].version })).json.notes.find(n => n.id === goals[0].id)
+    const x = (await panel('approve', { id: constraints[0].id, expectedVersion: constraints[0].version })).json.notes.find(n => n.id === constraints[0].id)
+    assert.equal(b.status, 'active')
+    assert.equal(x.status, 'approved')
+    const after = await previewMemoryOf(host)
+    assert.ok(after.includes('当前目标：B'))
+    assert.ok(after.includes('不要把导出顺序改掉'))
+
+    const nextTurn = admittedMemoryOf(await stepOf(host, events, 2, 1))
+    assert.match(nextTurn, /当前目标：B/)
+    assert.ok(nextTurn.includes('不要把导出顺序改掉'), '复盘模式下已批准约束每轮重新注入')
+
+    await stop(1)
+    assert.equal(reviews, 1, '已经复盘并已结束的轮次不能再触发')
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('project memory switch initializes an empty project instead of staying unopenable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-retro-init-'))
+  const host = await startHost({ cwd: root })
+  try {
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })).status, 200)
+    // .plame/ 还不存在；打开项目记忆开关必须顺手建好空骨架。
+    // 客户端会避免把空 revision 当成期望版本（见 client-registration 的契约断言）。
+    const opened = await host.call('/plastic-memories/project', { session: 's1', action: 'settings', retroEnabled: true })
+    assert.equal(opened.status, 200, JSON.stringify(opened.json))
+    const status = await host.call('/plastic-memories/project', { session: 's1', action: 'status' })
+    assert.equal(status.json.project.retroEnabled, true)
+    assert.equal(status.json.project.missing, undefined)
+    const files = await readdir(join(root, '.plame'))
+    assert.ok(files.includes('config.json') && files.includes('notes.json'))
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('project memory switch opens project management and memory in one request', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-retro-open-'))
+  const host = await startHost({ cwd: root })
+  try {
+    // 项目总开关还没开，项目记忆开关也应能一次点开；不能把两次写入
+    // 拆成两个可能落到不同工作区的请求。
+    const opened = await host.call('/plastic-memories/project', { session: 's1', action: 'open' })
+    assert.equal(opened.status, 200, JSON.stringify(opened.json))
+    const status = await host.call('/plastic-memories/project', { session: 's1', action: 'status' })
+    assert.equal(status.json.project.enabled, true)
+    assert.equal(status.json.project.retroEnabled, true)
+    assert.ok((await readdir(join(root, '.plame'))).includes('config.json'))
+    assert.ok((await readdir(join(root, '.plame'))).includes('notes.json'))
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('enabling a note that used to be on the last page floats it into the first page', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-float-page-'))
+  const host = await startHost({ cwd: root })
+  try {
+    // create 会把新便签插到最前；倒序创建，最终顺序是 one..nine，nine 在最后一页。
+    const names = ['nine', 'eight', 'seven', 'six', 'five', 'four', 'three', 'two', 'one']
+    const notes = {}
+    for (const name of names) notes[name] = await create(host, name)
+    // 把除第九条外的八条都关掉，只留下第九条作为唯一候选：它若在第一页之外，
+    // 打开后必须靠分页顺序直接回到第一页。
+    for (const name of names.filter((name) => name !== 'nine')) {
+      const before = await orderOf(host)
+      assert.equal((await host.call('/plastic-memories/note', {
+        action: 'toggle', id: notes[name].id, modeId: before.modeId, enabled: false, revision: before.revision,
+      })).status, 200)
+    }
+    // 再把第九条关掉：九条都未启用，第一页看不到第九条。
+    let page = await orderOf(host)
+    assert.equal((await host.call('/plastic-memories/note', {
+      action: 'toggle', id: notes.nine.id, modeId: page.modeId, enabled: false, revision: page.revision,
+    })).status, 200)
+    const firstPage = async () => {
+      const { status, json } = await host.call('/plastic-memories/snapshot', undefined, '?offset=0&limit=8')
+      assert.equal(status, 200, JSON.stringify(json))
+      return json
+    }
+    page = await firstPage()
+    assert.ok(!page.notes.items.some((note) => note.title === 'nine'), '第九条还在第一页之外')
+    // 再打开：它是唯一启用项，分页按显示顺序切，应该直接回到第一页。
+    const latest = await orderOf(host)
+    assert.equal((await host.call('/plastic-memories/note', {
+      action: 'toggle', id: notes.nine.id, modeId: latest.modeId, enabled: true, revision: latest.revision,
+    })).status, 200)
+    page = await firstPage()
+    assert.ok(page.notes.items.some((note) => note.title === 'nine'), '启用后不必加载更多就能看到它')
+    assert.equal(page.notes.items[0].title, 'nine', '启用项整体上浮到第一页最前')
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('damaged project refuses settings writes instead of overwriting the bad config', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-damaged-project-'))
+  const host = await startHost({ cwd: root })
+  try {
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })).status, 200)
+    assert.equal((await projectNoteOf(host, 's1', 'create', {
+      kind: 'constraint', title: '约束', body: '不要覆盖坏文件', reason: '否则原件丢失',
+    })).status, 200)
+    const configPath = join(root, '.plame', 'config.json')
+    const broken = '{"schemaVersion":1,"retroEnabled":'
+    await writeFile(configPath, broken, 'utf8')
+    const saved = await host.call('/plastic-memories/project', { session: 's1', action: 'settings', retroEnabled: true })
+    assert.equal(saved.status, 500, JSON.stringify(saved.json))
+    assert.match(saved.json.message, /损坏/, '损坏时只允许恢复，不允许拿默认值覆盖')
+    assert.equal(await readFile(configPath, 'utf8'), broken, '坏文件必须原样保留')
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('half-initialized project can be completed instead of being called damaged', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-half-project-'))
+  const host = await startHost({ cwd: root })
+  try {
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })).status, 200)
+    await mkdir(join(root, '.plame'), { recursive: true })
+    await writeFile(join(root, '.plame', 'config.json'), '{"schemaVersion":1}\n', 'utf8')
+    const before = await host.call('/plastic-memories/project', { session: 's1', action: 'status' })
+    assert.equal(before.json.project.missing, true, '只缺 notes 应显示为可补全，而不是损坏')
+    assert.equal(before.json.project.damaged, undefined)
+    const opened = await host.call('/plastic-memories/project', { session: 's1', action: 'settings', retroEnabled: true })
+    assert.equal(opened.status, 200, JSON.stringify(opened.json))
+    const after = await host.call('/plastic-memories/project', { session: 's1', action: 'status' })
+    assert.equal(after.json.project.damaged, undefined)
+    assert.equal(after.json.project.retroEnabled, true)
+    assert.ok((await readdir(join(root, '.plame'))).includes('notes.json'))
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('project generate writes both config and notes together, never a half project', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-project-init-'))
+  const host = await startHost({ cwd: root })
+  try {
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })).status, 200)
+    const generated = await host.call('/plastic-memories/project', { session: 's1', action: 'generate' })
+    assert.equal(generated.status, 200, JSON.stringify(generated.json))
+    const status = await host.call('/plastic-memories/project', { session: 's1', action: 'status' })
+    assert.equal(status.json.project.damaged, undefined, '骨架齐全，不能判成损坏')
+    const files = await readdir(join(root, '.plame'))
+    assert.ok(files.includes('config.json') && files.includes('notes.json'), '两个文件必须一起出现')
+  } finally { await host.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('approved successor alone enters the next wire preview and admitted request', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-goal-wire-'))
+  const events = [], requests = [], unsolicited = []
+  const host = await startHost({ cwd: root, events })
+  try {
+    host.agent.followup = (...args) => unsolicited.push({ method: 'followup', args })
+    host.agent.inject = (...args) => unsolicited.push({ method: 'inject', args })
+    const panel = async (subAction, args) => {
+      const { status, json } = await projectNoteOf(host, 's1', subAction, args)
+      assert.equal(status, 200, JSON.stringify(json))
+      return json.notes
+    }
+    const dispatch = async (turn, step = 1) => {
+      await stepOf(host, events, turn, step, { capture: messages => requests.push(structuredClone(messages)) })
+      return admittedMemoryOf(requests.at(-1))
+    }
+
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })).status, 200)
+    await enableProjectMemory(host)
+    const [unrelated] = await panel('create', { kind: 'goal', title: '另一个草案', body: '提取陶片的纹样', criteria: '导出纹样索引' })
+    const aDraft = (await panel('create', { kind: 'goal', title: 'A', body: '整理蓝帆航线', criteria: '核对十处港口' })).at(-1)
+    const a = (await panel('approve', { id: aDraft.id, expectedVersion: aDraft.version })).at(-1)
+    assertCurrentGoal(await previewMemoryOf(host), a, [unrelated])
+    assertCurrentGoal(await dispatch(1), a, [unrelated])
+    const evidence = '十处港口逐一核对完毕。'
+    respond(events, 1, evidence, 'tool-calls')
+    const tool = host.tool('project_note')
+    const run = args => tool.execute(args, { agent: host.agent })
+    assert.equal((await run({ action: 'complete', id: a.id, expectedVersion: a.version, evidence,
+      title: 'B', body: '调查石桥拱面', criteria: '量出三个桥孔' })).ok, true)
+    const { notes } = JSON.parse((await run({ action: 'list' })).text)
+    const completed = notes.find(n => n.id === a.id)
+    const b = notes.find(n => n.previousId === a.id)
+    assert.equal(completed.status, 'done')
+    assert.equal(completed.evidence, evidence)
+    assert.equal(b?.status, 'draft')
+    const bIndex = notes.indexOf(b)
+    const card = await host.call('/plastic-memories/snapshot', undefined, '?session=s1&limit=1&offset=' + bIndex)
+    assert.equal(card.status, 200, JSON.stringify(card.json))
+    assert.deepEqual(card.json.project.notes.items.map(n => n.id), [b.id], '上一目标不在这一页')
+    assert.deepEqual(card.json.project.notes.items[0].review, { body: b.body, previous: { title: a.title, evidence } })
+    await endTurnOf(host, events, 1)
+
+    assertCurrentGoal(await previewMemoryOf(host), null, [a, b, unrelated])
+    assertCurrentGoal(await dispatch(2), null, [a, b, unrelated])
+    const edited = (await panel('update', { id: b.id, expectedVersion: b.version,
+      body: '盘点青铜展柜', criteria: '签收七件展品' })).find(n => n.id === b.id)
+    const before = { requests: requests.length, events: events.length }
+    const approved = (await panel('approve', { id: b.id, expectedVersion: edited.version })).find(n => n.id === b.id)
+    assert.equal(approved.status, 'active')
+    assert.deepEqual(unsolicited, [], '审核不得向会话调用 followup 或 inject')
+    assert.equal(requests.length, before.requests)
+    assert.equal(events.length, before.events)
+    assertCurrentGoal(await dispatch(2, 2), null, [a, b, edited, unrelated])
+    await endTurnOf(host, events, 2)
+
+    const wire = await previewMemoryOf(host)
+    const request = await dispatch(3)
+    for (const text of [wire, request]) assertCurrentGoal(text, approved, [a, b, unrelated])
+    assert.equal(request, wire, '使用同一份当前项目目标，不从旧请求回填')
+    assert.equal(events.find(e => e.type === 'user/message' && e.data.id === requests[0].at(-1).id)?.data.content[0].text,
+      admittedMemoryOf(requests[0]), '已接纳的 A 留在历史里，不回填到下一轮目标段')
+  } finally {
+    await host.stop()
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('legacy goals require human review and competing approvals leave one active goal', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-legacy-goals-')), events = []
+  const host = await startHost({ cwd: root, events })
+  try {
+    const dir = join(root, '.plame')
+    const legacy = [
+      { id: 'old-on', kind: 'goal', title: '旧目标一', body: '保留古籍原文', enabled: true, version: 3 },
+      { id: 'old-off', kind: 'goal', title: '旧目标二', body: '整理印章草稿', enabled: false, version: 7 },
+    ]
+    await mkdir(dir)
+    await writeFile(join(dir, 'config.json'), JSON.stringify(emptyConfig()))
+    await writeFile(join(dir, 'notes.json'), JSON.stringify({ schemaVersion: 1, notes: legacy }))
+    assert.equal((await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })).status, 200)
+    await enableProjectMemory(host)
+    const panel = (subAction, body) => projectNoteOf(host, 's1', subAction, body)
+    const run = args => host.tool('project_note').execute(args, { agent: host.agent })
+    const list = async () => JSON.parse((await run({ action: 'list' })).text).notes
+    const before = await list()
+    assert.deepEqual(before.map(({ id, kind, title, body, enabled, version }) => ({ id, kind, title, body, enabled, version })), legacy)
+    assert.deepEqual(before.map(n => n.status), ['draft', 'draft'])
+    assertCurrentGoal(await previewMemoryOf(host), null, legacy)
+    assertCurrentGoal(admittedMemoryOf(await stepOf(host, events, 1)), null, legacy)
+    const missingCriteria = await panel('approve', { id: legacy[0].id, expectedVersion: legacy[0].version })
+    assert.notEqual(missingCriteria.status, 200)
+    assert.match(missingCriteria.json.message, /验收条件/)
+
+    const proposed = { kind: 'goal', title: 'AI 提案', body: '编制馆藏清单', criteria: '比对三份台账' }
+    assert.equal((await run({ action: 'create', ...proposed })).ok, true, '目标草案不需要约束的原因或引用')
+    const proposal = (await list()).find(n => n.title === proposed.title)
+    assert.equal(proposal?.status, 'draft')
+    await assert.rejects(run({ action: 'approve', id: proposal.id, expectedVersion: proposal.version }), /未知/)
+    await assert.rejects(run({ action: 'update', id: proposal.id, body: '绕过审核' }), /审核/)
+
+    const prepared = []
+    for (const [i, goal] of legacy.entries()) {
+      const saved = await panel('update', { id: goal.id, expectedVersion: goal.version, criteria: '复核目录页 ' + (i + 1) })
+      assert.equal(saved.status, 200, JSON.stringify(saved.json))
+      prepared.push(saved.json.notes.find(n => n.id === goal.id))
+    }
+    const stale = await panel('update', { id: legacy[1].id, expectedVersion: legacy[1].version, criteria: '旧稿不能写回' })
+    assert.notEqual(stale.status, 200)
+    assert.match(stale.json.message, /其他改动/)
+
+    const raced = await Promise.all(prepared.map(n => panel('approve', { id: n.id, expectedVersion: n.version })))
+    assert.equal(raced.filter(r => r.status === 200).length, 1)
+    assert.match(raced.find(r => r.status !== 200).json.message, /当前目标/)
+    const rows = await list()
+    const active = rows.filter(n => n.status === 'active')
+    assert.equal(active.length, 1)
+    const loser = prepared.find(n => n.id !== active[0].id)
+    assert.deepEqual(rows.find(n => n.id === loser.id), loser, '并发失败不改草稿、内容或开关')
+    const rejected = await panel('reject', { id: loser.id, expectedVersion: loser.version })
+    assert.equal(rejected.status, 200)
+    const rejectedNote = rejected.json.notes.find(n => n.id === loser.id)
+    assert.equal(rejectedNote.status, 'rejected')
+    assert.equal(rejectedNote.enabled, loser.enabled)
+    assertCurrentGoal(await previewMemoryOf(host), active[0], [loser, proposed])
+    await endTurnOf(host, events, 1)
+    assertCurrentGoal(admittedMemoryOf(await stepOf(host, events, 2)), active[0], [loser, proposed])
+  } finally {
+    await host.stop()
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('project goals stay in their own workspace and a final goal creates no successor', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-goal-workspaces-')), events = [], otherEvents = []
+  const cwd = join(root, 'first'), otherCwd = join(root, 'second')
+  await Promise.all([mkdir(cwd), mkdir(otherCwd)])
+  const other = { session: { id: 's2', meta: { cwd: otherCwd }, snapshotEvents: () => otherEvents } }
+  const host = await startHost({ cwd, events, additionalAgents: [other] })
+  try {
+    for (const session of ['s1', 's2']) {
+      assert.equal((await host.call('/plastic-memories/project', { session, action: 'toggle', enabled: true })).status, 200)
+      await enableProjectMemory(host, session)
+    }
+    const note = async (session, subAction, fields) => {
+      const result = await projectNoteOf(host, session, subAction, fields)
+      assert.equal(result.status, 200, JSON.stringify(result.json))
+      assert.equal(result.json.notes.length, 1)
+      return result.json.notes[0]
+    }
+    const aDraft = await note('s1', 'create', { kind: 'goal', title: '工作区一', body: '清点地图底稿', criteria: '六份地图已归盒' })
+    const zDraft = await note('s2', 'create', { kind: 'goal', title: '工作区二', body: '修订钟面图样', criteria: '十二处刻度已校验' })
+    const wrongApproval = await projectNoteOf(host, 's2', 'approve', { id: aDraft.id, expectedVersion: aDraft.version })
+    assert.notEqual(wrongApproval.status, 200)
+    const a = await note('s1', 'approve', { id: aDraft.id, expectedVersion: aDraft.version })
+    const z = await note('s2', 'approve', { id: zDraft.id, expectedVersion: zDraft.version })
+    assertCurrentGoal(await previewMemoryOf(host, 's1'), a, [z])
+    assertCurrentGoal(await previewMemoryOf(host, 's2'), z, [a])
+    assertCurrentGoal(admittedMemoryOf(await stepOf(host, events, 1)), a, [z])
+    assertCurrentGoal(admittedMemoryOf(await stepOf(host, otherEvents, 1, 1, { agent: other })), z, [a])
+
+    const tool = host.tool('project_note')
+    const final = { action: 'complete', id: a.id, expectedVersion: a.version, final: true, evidence: a.criteria }
+    respond(otherEvents, 1, z.criteria, 'tool-calls')
+    await assert.rejects(tool.execute(final, { agent: other }), /本轮.*版本/)
+    respond(events, 1, a.criteria, 'tool-calls')
+    assert.equal((await tool.execute(final, { agent: host.agent })).ok, true)
+    const current = async agent => JSON.parse((await tool.execute({ action: 'list' }, { agent })).text).notes
+    const done = await current(host.agent)
+    assert.equal(done.length, 1, 'final:true 不创建继任草案')
+    assert.equal(done[0].id, a.id)
+    assert.equal(done[0].status, 'done')
+    assert.equal(done[0].evidence, final.evidence)
+    assert.deepEqual(await current(other), [z], '另一工作区的目标和版本不受影响')
+    await endTurnOf(host, events, 1)
+    assertCurrentGoal(await previewMemoryOf(host, 's1'), null, [a, z])
+    assertCurrentGoal(admittedMemoryOf(await stepOf(host, events, 2)), null, [a, z])
+    assertCurrentGoal(await previewMemoryOf(host, 's2'), z, [a])
+    assertCurrentGoal(admittedMemoryOf(await stepOf(host, otherEvents, 2, 1, { agent: other })), z, [a])
+  } finally {
+    await host.stop()
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('project_note executes from the tool scope, not the web-route scope', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pm-project-tool-')), events = []
+  try {
+    const host = await startHost({ cwd: root, events })
     try {
       await host.call('/plastic-memories/project', { session: 's1', action: 'toggle', enabled: true })
       await mkdir(join(root, '.plame'), { recursive: true })
@@ -1055,6 +1628,7 @@ test('project_note executes from the tool scope, not the web-route scope', async
         boundModeId: '',
         skillsOverride: false,
         skills: [],
+        retroEnabled: true,
         codeScope: { include: [], ignore: [], maxFiles: 40, maxBytesPerFile: 20000 },
       }), 'utf8')
       await writeFile(join(root, '.plame', 'notes.json'), JSON.stringify({ schemaVersion: 1, notes: [] }), 'utf8')
@@ -1062,12 +1636,80 @@ test('project_note executes from the tool scope, not the web-route scope', async
       assert.ok(tool, 'project_note 工具必须真的注册到宿主')
       // 真实会话里 execute 在 apply 作用域：这里不能出现 resolveWorkspace
       // 这种只在 exposeService 里才有的名字，否则实际调用会 ReferenceError。
+      await writeFile(join(root,'app.js'),'one\ntwo\nthree\nfour\n')
+      const exec = { agent: host.agent }
       const result = await tool.execute(
-        { action: 'create', title: 'AI 便签', body: '正文', kind: 'constraint', refs: [] },
+        { action: 'create', title: 'AI 便签', body: '不要交换第二行和第三行', reason: '解析器按顺序读取两行', kind: 'constraint', refs: [{path:'app.js',line:2,endLine:3}] },
         { agent: { session: { id: 's1', meta: { cwd: root } } } },
       )
       assert.equal(result.ok, true)
       assert.match(result.text, /已写入项目便签/)
+      const run = args => tool.execute(args,exec)
+      const lookup = async (line) => JSON.parse((await run({action:'lookup',path:'app.js',line})).text)
+      const all = JSON.parse((await run({ action: 'lookup', path: 'app.js' })).text)
+      assert.deepEqual(all, (await host.call('/plastic-memories/project', { session: 's1', action: 'lookup', path: 'app.js' })).json)
+      assert.equal(all.notes[0].reason, '解析器按顺序读取两行')
+      assert.equal(all.notes[0].refs[0].snippet, 'two\nthree')
+      const withoutReason = { action: 'create', kind: 'constraint', title: '缺原因', body: '不要删除第一行的头标记', refs: [{ path: 'app.js', line: 1 }] }
+      await assert.rejects(run(withoutReason), /原因/)
+      await assert.rejects(run({ ...withoutReason, body: '  ', reason: '解析器用它识别格式' }), /正文/)
+      for (const path of ['../outside.js', '.plame/notes.json']) await assert.rejects(run({ ...withoutReason, reason: '解析器用它识别格式', refs: [{ path, line: 1 }] }))
+      await assert.rejects(run({ ...withoutReason, reason: '解析器用它识别格式', refs: [{ path: 'app.js', line: 2, endLine: 99 }] }), /末尾/)
+      await assert.rejects(run({action:'lookup',path:'app.js',line:5,endLine:99}), /范围/)
+      assert.equal((await lookup(3)).notes.length,1)
+      await writeFile(join(root,'app.js'),'zero\none\ntwo\nthree\nfour\n')
+      assert.equal((await lookup(2)).notes.length,0)
+      const [moved] = (await lookup(4)).notes[0].refs
+      assert.deepEqual([moved.line, moved.endLine, moved.snippet], [3, 4, 'two\nthree'])
+      const original = JSON.parse(await readFile(join(root, '.plame', 'notes.json'), 'utf8')).notes[0]
+      assert.equal(original.refs[0].line, 2, '查询成功也不能自动写回位置')
+      await writeFile(join(root,'app.js'),'zero\none\ntwo\nchanged\nfour\n')
+      assert.equal((await lookup(4)).stale.length,1)
+      const staleStatus = (await host.call('/plastic-memories/project', { session: 's1', action: 'status' })).json.project
+      assert.deepEqual(staleStatus.notes[0].locations, [{ path: 'app.js', stale: true }])
+      const repeated = 'one\ntwo\nthree\nfour\n\n'
+      await writeFile(join(root,'app.js'), repeated + repeated)
+      assert.equal((await lookup(2)).notes.length, 0, '重复且上下文相同不能猜选第一处')
+      assert.equal((await lookup(2)).stale.length, 1)
+      const panel = (subAction, body) => host.call('/plastic-memories/project',{session:'s1',action:'note',subAction,...body})
+      // 工具也能创建没有代码引用的约束：引用是可选项，不是新建门槛。
+      const noRef = await run({ action: 'create', kind: 'constraint', title: '无引用', body: '不要交换第二行和第三行', reason: '解析器按顺序读取两行' })
+      assert.equal(noRef.ok, true, '工具创建无引用约束应成功')
+      const noRefNote = JSON.parse((await run({ action: 'list' })).text).notes.find(n => n.title === '无引用')
+      assert.ok(noRefNote)
+      assert.deepEqual(noRefNote.refs, [])
+      assert.equal((await run({ action: 'delete', id: noRefNote.id })).ok, true, '约束仍可删除')
+      const rebound = await panel('update', { id: original.id, expectedVersion: original.version,
+        refsReplace: [{ from: original.refs[0], to: { path: 'app.js', line: 7, endLine: 8 } }] })
+      assert.equal(rebound.status, 200)
+      assert.equal((await lookup(2)).notes.length, 0)
+      assert.deepEqual((await lookup(8)).notes[0].refs.map(r => [r.line, r.endLine]), [[7, 8]])
+      const first = (await panel('create',{kind:'goal',title:'A',body:'实现 A',criteria:'A 通过'})).json.notes.at(-1)
+      assert.equal(first.status,'draft')
+      const active=(await panel('approve',{id:first.id,expectedVersion:first.version})).json.notes.at(-1)
+      assert.equal(active.status,'active')
+      await assert.rejects(run({action:'delete',id:active.id}),/删除目标/)
+      const finish={action:'complete',id:active.id,expectedVersion:active.version,title:'B',body:'实现 B',criteria:'B 通过',evidence:'A 测试通过'}
+      await assert.rejects(run(finish), /本轮/, '仅查询或看到目标 id 不等于本轮收到了目标')
+      const [memory] = await stepOf(host, events, 1, 1, { commit: false })
+      assert.ok(memory.content[0].text.includes('实现 A'))
+      await assert.rejects(run(finish), /实际收到/, '提出注入但未被宿主收录不能完成')
+      events.push({ type: 'user/message', data: memory })
+      respond(events, 1, 'A 测试通过', 'tool-calls')
+      await assert.rejects(run({ ...finish, evidence: '  ' }), /依据/)
+      await assert.rejects(tool.execute(finish, { agent: { session: { id: 'other', meta: { cwd: root }, snapshotEvents: () => events } } }), /本轮/)
+      await assert.rejects(run({ ...finish, expectedVersion: active.version + 1 }), /版本/)
+      const twoFinishes = await Promise.allSettled([run(finish), run(finish)])
+      assert.equal(twoFinishes.filter(r => r.status === 'fulfilled').length, 1)
+      await assert.rejects(run(finish),/版本/)
+      const notes=JSON.parse((await run({action:'list'})).text).notes
+      assert.equal(notes.find(n=>n.id===active.id).status,'done')
+      const draft=notes.at(-1)
+      assert.equal(draft.status,'draft'); assert.equal(draft.previousId,active.id)
+      const revised=(await panel('update',{id:draft.id,expectedVersion:draft.version,body:'先做 B2',criteria:'B2 通过'})).json.notes.at(-1)
+      assert.notEqual((await panel('approve',{id:draft.id,expectedVersion:draft.version})).status,200)
+      const approved=(await panel('approve',{id:draft.id,expectedVersion:revised.version})).json.notes.at(-1)
+      assert.equal(approved.status,'active'); assert.equal(approved.body,'先做 B2')
       const saved = JSON.parse(await readFile(join(root, '.plame', 'notes.json'), 'utf8'))
       assert.ok(saved.notes.some((note) => note.title === 'AI 便签'), '工具必须写到当前工作区')
       await new Promise((resolve) => setTimeout(resolve, 50))

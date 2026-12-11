@@ -195,7 +195,62 @@ test('拖动只表达「放在某一行旁边」，不再有「移到末尾」',
     assert.ok(!src.includes(gone), '不再出现旧落点机制的 ' + gone)
   }
   assert.ok(/function beginDrag/.test(src), '只有一个拖动入口')
-  assert.ok(/beginDrag\(\{ kind: 'group', id: g\.id, groupId: null \}, ev\)/.test(src), '组合标头拖的是整块组合')
+  assert.ok(/beginDrag\(\{ kind: 'group', id: g\.id, groupId: null, used: g\.used === true, policy: g\.policy \|\| 'prefix' \}, ev\)/.test(src), '组合标头拖的是整块组合，并带上激活档位与前缀/后缀档')
+  assert.ok(/beginDrag\(\{ kind: 'note', id: row\.id, groupId: null, used: row\.used === true, policy: row\.policy \|\| 'prefix' \}, ev\)/.test(src), '散装便签拖动也带激活档位与前缀/后缀档')
+})
+
+test('已激活便签上浮，拖动只在同档内换位', async () => {
+  assert.match(SOURCE, /return \(b\.used === true \? 1 : 0\) - \(a\.used === true \? 1 : 0\)\s*\n\s*\|\| \(ap === 'suffix'/, '启用档整体排在禁用档之前，后缀也能上浮')
+  assert.ok(/\(b\.used === true \? 1 : 0\) - \(a\.used === true \? 1 : 0\)/.test(SOURCE), '排序把 used 放在序号之前')
+  assert.ok(/"data-used": row\.used === true \? 'true' : 'false'/.test(SOURCE), '便签行带激活档位')
+  assert.ok(/node\.getAttribute\('data-used'\) !== \(item\.used === true \? 'true' : 'false'\)/.test(SOURCE), '拖动作用域过滤到同一档')
+  assert.ok(/nodePolicy !== \(item\.policy \|\| 'prefix'\)/.test(SOURCE), '拖动作用域也过滤前缀/后缀，避免跨块弹回')
+  assert.ok(/"data-policy": g\.policy \|\| 'prefix'/.test(SOURCE), '组合行带前缀/后缀档')
+})
+
+test('技能开关已迁到系统页，便签页不再渲染', async () => {
+  assert.ok(/function SkillsBlock\(props\)/.test(SOURCE), '系统页有独立技能块')
+  assert.ok(/e\(SkillsBlock, \{/.test(SOURCE), '系统页真正挂载技能块')
+  assert.ok(!/skillsBlock/.test(SOURCE), '便签页不再保留旧技能块变量')
+  assert.ok(!/var skillOn/.test(SOURCE), '技能计数只在系统页计算')
+  assert.ok(/focusOn\(\{ skill: row\.skill \}\)/.test(SOURCE), '技能悬停传的是技能名，不再包成 source')
+})
+
+test('项目 AGENTS.md 卡片默认只留标题，保存或取消后回到折叠态', async () => {
+  assert.ok(/compact: true,/.test(SOURCE), '项目页给来源行传紧凑模式')
+  assert.ok(/!compact \|\| expanded[\s\S]{0,40}\? e\('div', \{ key: 'meta'/.test(SOURCE), '折叠态不渲染元信息与路径')
+  assert.ok(/!compact \|\| expanded[\s\S]{0,40}\? e\(OriginBadge/.test(SOURCE), '折叠态不渲染来源徽标，只剩标题')
+  assert.ok(/\.pm-memo\.is-compact \{ padding: 4px 8px;/.test(SOURCE), '紧凑模式压低上下留白')
+  const begins = SOURCE.match(/function begin\(row\) \{[\s\S]*?\n      \}/g) ?? []
+  assert.ok(begins.length >= 2)
+  assert.ok(begins.every(block => !block.includes('setOpen(row.key)')), '改写入口不再顺手展开正文')
+  assert.ok(/onCancel: function \(\) \{ setEditing\(''\); setOpen\(''\) \}/.test(SOURCE), '收起会同时关闭展开态')
+  assert.match(SOURCE, /setEditing\(function \(current\) \{ return current === row\.key \? '' : current \}\)/, '保存成功后只收起发起保存的那一行')
+  assert.match(SOURCE, /setOpen\(function \(current\) \{ return current === row\.key \? '' : current \}\)/, '保存成功后只收起发起保存的那一行')
+  assert.ok(/onClick: props\.busy \? undefined : function/.test(SOURCE), '保存中不允许点标题折叠')
+  assert.ok(/onClick: compact && expanded !== true && props\.busy !== true/.test(SOURCE), '折叠态整张纸可点，箭头与留白也打不开的 bug')
+  assert.ok(/event\.stopPropagation\(\)/.test(SOURCE), '标题点击要阻止冒泡，避免整卡再切一次把它重新收起')
+  assert.ok(SOURCE.includes("expanded ? '收起' : '展开'"), '折叠/展开要有常驻文字提示，不能只靠 6px 箭头')
+  assert.ok(/key: 'c', small: true, variant: 'ghost', disabled: props\.busy/.test(SOURCE), '保存中不允许取消')
+})
+
+test('项目记忆开关与待审约束在项目页可见', async () => {
+  assert.ok(SOURCE.includes("'项目记忆开关'"), '项目页有项目记忆开关')
+  assert.ok(/act\.setProjectSettings\(\{ retroEnabled: !retroOn \}\)/.test(SOURCE), '开关写回项目配置')
+  assert.ok(/var retroCard = e\('section'/.test(SOURCE), '项目记忆开关始终渲染，总开关关闭或缺文件时也不能藏起来')
+  assert.ok(/p\.enabled !== true\) return e\('div'[\s\S]*?\[head, retroCard, agentsCard\]/.test(SOURCE), '总开关关闭时仍带项目记忆开关')
+  assert.ok(SOURCE.includes('openProjectMemory'), '项目关闭时点项目记忆开关会先开项目管理')
+  assert.ok(SOURCE.includes('关闭：不把任何项目便签注入本轮上下文'), '关闭态说明不注入')
+  assert.ok(/if \(expected\) payload\.expectedRevision = expected/.test(SOURCE), '空 revision 不能被当成期望版本，否则首次打开必冲突')
+  assert.ok(/n\.status === 'draft' \? n\.review : null/.test(SOURCE), '待审约束也带完整正文')
+  assert.ok(SOURCE.includes("'待审约束正文'"), '约束草稿有独立的待审标题')
+})
+
+test('手动新建约束不强制代码位置，只校验填进来的格式', async () => {
+  assert.ok(!SOURCE.includes('请填写至少一处代码引用'))
+  assert.ok(SOURCE.includes('代码位置（可选）'), '输入框写明可选')
+  assert.ok(/refs\.some\(function \(ref\) \{ return !ref \}\)/.test(SOURCE), '留空放行，填错才拦')
+  assert.ok(/if \(draft\.kind !== 'goal' && refs\.some/.test(SOURCE))
 })
 
 // 落点的算术是纯函数，直接测：指针的纵坐标落在哪两条行中线之间，就是哪条缝。
@@ -514,7 +569,7 @@ test('项目便签有开关、手动新建、点标题改名与删除', async ()
   assert.ok(/subAction: 'toggle'/.test(src), '路由动作是 toggle')
   assert.ok(/className: 'pm-note__sw'/.test(src), '卡片头上有开关')
   assert.ok(/onChange: function \(\) \{ act\.toggleProjectNote\(n\.id, n\.enabled === false\) \}/.test(src), '开关直接调 toggle')
-  assert.ok(/function saveNew/.test(src) && /createProjectNote\(\{ title: title, body: body, kind: draft\.kind \}\)/.test(src),
+  assert.ok(/function saveNew/.test(src) && /createProjectNote\(\{ title: title, body: body, kind: draft\.kind, criteria: draft\.criteria, reason: draft\.reason, refs: refs \}\)/.test(src),
     '手动新建复用 create 路由')
   assert.ok(/createBusy \? '保存中…' : '保存'/.test(src), '新建有忙碌态')
   assert.ok(/function deleteNoteCard/.test(src) && /deleteProjectNote\(note\.id, Number\.isInteger\(note\.version\)/.test(src),

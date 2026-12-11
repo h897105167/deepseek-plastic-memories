@@ -18,9 +18,9 @@ function stateWith(count, policy = 'prefix') {
   return { state, mode, notes }
 }
 
-/** 项目边：项目便签仍走「首次」注入，policy 字段不由面板暴露。 */
+/** 项目边：开关打开时才注入项目便签；policy 字段不由面板暴露。 */
 function projectWith(notes) {
-  return { enabled: true, scope: '/w', notes }
+  return { enabled: true, retroEnabled: true, scope: '/w', notes }
 }
 
 test('isDue treats an unseen key as due for every policy', () => {
@@ -57,6 +57,14 @@ test('two sessions do not consume each other\'s project records', () => {
   assert.ok(other !== null, '另一个会话在同一 turn/step 上仍应收到')
 })
 
+test('an empty project still gets a retro anchor marker', () => {
+  const { state, mode } = stateWith(0)
+  const preview = previewPayload({ state, modeId: mode.id, sessionId: 's1', turn: 1, step: 1, project: projectWith([]), ledger: new Map() })
+  assert.ok(preview !== null)
+  assert.match(preview.text, /还没有已批准的约束或目标/)
+  assert.ok(preview.entries.some((entry) => entry.noteId === 'project-marker'), '空项目也要有本轮投递锚点')
+})
+
 test('preview alone does not record delivery, so a dropped payload can be retried', () => {
   const { state, mode } = stateWith(0)
   const project = projectWith([{ id: 'p1', title: 'p', body: 'body', enabled: true }])
@@ -77,7 +85,7 @@ test('preview alone does not record delivery, so a dropped payload can be retrie
 
 test('global notes no longer enter the context payload; only project notes do', () => {
   const { state, mode } = stateWith(1, 'prefix')
-  const project = projectWith([{ id: 'p1', title: '项目目标', body: 'p', enabled: true, kind: 'goal' }])
+  const project = projectWith([{ id: 'p1', title: '项目目标', body: 'p', enabled: true, kind: 'constraint' }])
   const compiled = previewPayload({ state, modeId: mode.id, sessionId: 's', turn: 1, step: 1, project, ledger: new Map() })
   assert.match(compiled.text, /^<memory_payload>/)
   assert.match(compiled.text, /\np\n/)
@@ -90,6 +98,17 @@ test('a disabled project contributes nothing', () => {
   const { state, mode } = stateWith(1)
   const project = { enabled: false, notes: [{ id: 'p1', title: 'x', body: 'y', enabled: true }] }
   assert.equal(previewPayload({ state, modeId: mode.id, sessionId: 's', turn: 1, step: 1, project, ledger: new Map() }), null)
+})
+
+test('project memory is off by default even when the project itself is enabled', () => {
+  const { state, mode } = stateWith(1)
+  const project = {
+    enabled: true,
+    scope: '/w',
+    notes: [{ id: 'p1', title: '项目目标', body: 'p', enabled: true, kind: 'constraint' }],
+  }
+  assert.equal(previewPayload({ state, modeId: mode.id, sessionId: 's', turn: 1, step: 1, project, ledger: new Map() }), null,
+    'retroEnabled 缺省为 false 时不能偷偷注入项目便签')
 })
 
 test('decoration keeps prefix and suffix in list order', () => {

@@ -16,7 +16,7 @@
  */
 
 import { mkdir, open, readFile, readdir, lstat, realpath, stat } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -35,12 +35,13 @@ import {
 } from './lib/store.mjs'
 import {
   FILES, PROJECT_DIR, PathEscapeError, ProjectConflictError, emptyConfig, inspectProject,
-  isInside, normalizeRefs,
+  isInside, normalizeRefs, validateConfig,
   mutateProjectFile, preserveCorrupt, projectDir, removeProject, validateNotes, writeProjectFile,
 } from './lib/project.mjs'
 import {
   collectCode, EXCLUDED_DIRS, isSecretName, isSourceName, revisionOfText, sniffUnsafe,
 } from './lib/code.mjs'
+import { GOAL_PRESET, assessGoal, assessRetro, deliveredTurn, goalForTurn } from './lib/project-goals.mjs'
 import { GENERATOR_PRESET, LABELER_PRESET, PROBE_PRESET, createGenerator } from './lib/generator.mjs'
 import { compressTurns } from './lib/generate.mjs'
 import { createLabelStore, createLabeler, loadLabelSkill } from './lib/label.mjs'
@@ -251,6 +252,29 @@ export function noteRow(note, state, modeId) {
 }
 
 /**
+ * 面板列表的显示顺序。
+ *
+ * 分页必须按这个顺序切，而不能先按库里的保存顺序切再让前端在已加载的
+ * 一小段里排序：否则沉在后面的便签即使启用了，也要等用户点很多次
+ * 「加载更多」把它取回来，才会在眼前上浮。
+ *
+ * 顶层散装便签优先于组合成员（组合成员由 groups 单独携带），
+ * 然后已启用优先、前缀优先、再按服务端序号。组内成员保持原有顺序。
+ *
+ * @param {object} a - 带 topIndex 的列表行。
+ * @param {object} b - 带 topIndex 的列表行。
+ * @returns {number} 排序值。
+ */
+export function compareNoteRows(a, b) {
+  const loose = (row) => (row.topIndex === null || row.topIndex === undefined ? 0 : 1)
+  const index = (row) => (Number.isInteger(row.topIndex) ? row.topIndex : Number.MAX_SAFE_INTEGER)
+  return loose(b) - loose(a)
+    || (b.used === true ? 1 : 0) - (a.used === true ? 1 : 0)
+    || (a.policy === 'suffix' ? 1 : 0) - (b.policy === 'suffix' ? 1 : 0)
+    || index(a) - index(b)
+}
+
+/**
  * 把面板传来的工作区相对路径变成可读的绝对路径。
  *
  * 拒绝绝对路径、盘符、NUL 和 `..`；再用 realpath 挡一次符号链接越界。
@@ -296,8 +320,8 @@ async function safeProjectPath(workspaceRoot, raw) {
  * @param {object} body - 面板请求。
  * @returns {Promise<object>} 片段与定位信息。
  */
-async function readProjectSnippet(workspaceRoot, body) {
-  const target = await safeProjectPath(workspaceRoot, body.path)
+async function readProjectSource(workspaceRoot, path) {
+  const target = await safeProjectPath(workspaceRoot, path)
   if (target === null) throw new Error('引用路径必须是工作区内的相对路径')
   if (target.rel.split('/').some((part) => EXCLUDED_DIRS.includes(part))) {
     throw new Error('这个目录不在可引用的源码范围里')
@@ -334,22 +358,39 @@ async function readProjectSnippet(workspaceRoot, body) {
   if (unsafe !== null) throw new Error('拒绝读取：' + unsafe)
   const text = buffer.toString('utf8')
   const revision = revisionOfText(text)
-  const lines = text.split(/\r?\n/)
+  return { target, revision, lines: text.split(/\r?\n/) }
+}
 
+// Cache only within this read operation. A later lookup or turn must see filesystem changes.
+function sourceReader(workspaceRoot) {
+  const files = new Map()
+  return (path) => {
+    if (!files.has(path)) files.set(path, readProjectSource(workspaceRoot, path))
+    return files.get(path)
+  }
+}
+
+async function readProjectSnippet(workspaceRoot, body) {
+  return resolveSnippet(await readProjectSource(workspaceRoot, body.path), body)
+}
+
+function resolveSnippet({ target, revision, lines }, body) {
   let line = Number(body.line)
   if (!Number.isInteger(line) || line < 1) throw new Error('行号必须是正整数')
+  let last = body.endLine ?? line
+  if (!Number.isInteger(last) || last < line || last-line >= 100) throw new Error('引用范围须在 1–100 行内')
   let relocated = false
   const saved = typeof body.snippet === 'string' ? body.snippet : ''
   const changed = typeof body.revision === 'string' && body.revision !== '' && body.revision !== revision
   if (!changed && line > lines.length) throw new Error('行号超出文件末尾；请重新选择行')
   if (changed) {
+    const width = last - line + 1
+    const segment = saved.split('\n')
+    if (segment.length !== width) throw new Error('文件已变更，范围需重新绑定')
     if (saved.trim() === '') throw new Error('文件已变更，原来引用的是空白行，无法唯一定位；请重新选择行')
     let hits = []
-    for (let index = 0; index < lines.length; index += 1) if (lines[index] === saved) hits.push(index + 1)
-    if (hits.length === 0) {
-      // 兼容旧记录：老版本只存了 trim 后的短文本，再按 trim 做一次唯一匹配。
-      for (let index = 0; index < lines.length; index += 1) if (lines[index].trim() === saved.trim()) hits.push(index + 1)
-    }
+    for (let index = 0; index < lines.length; index += 1) if (lines[index] === segment[0] && segment.every((s,i) => lines[index+i] === s)) hits.push(index + 1)
+
     const before = Array.isArray(body.before)
       ? body.before.filter((item) => typeof item === 'string').slice(-2)
       : []
@@ -362,7 +403,7 @@ async function readProjectSnippet(workspaceRoot, body) {
           if (lines[candidate - 2 - (before.length - 1 - index)] !== before[index]) return false
         }
         for (let index = 0; index < after.length; index += 1) {
-          if (lines[candidate + index] !== after[index]) return false
+          if (lines[candidate + width - 1 + index] !== after[index]) return false
         }
         return true
       })
@@ -378,16 +419,25 @@ async function readProjectSnippet(workspaceRoot, body) {
       throw new Error('文件已变更，原来的那一行有多处相同内容；请重新选择行')
     }
     line = anchored[0]
+    last = line + width - 1
     relocated = true
   }
   if (line > lines.length) throw new Error('行号超出文件末尾；请重新选择行')
-  if (lines[line - 1].length > 2000) throw new Error('这一行超过 2000 字符，无法做稳定引用；请选择更短的行')
+  if (last > lines.length) throw new Error('引用范围超出文件末尾')
+  const segment = lines.slice(line - 1, last)
+  if (!changed && body.revision && typeof body.snippet === 'string' && segment.join('\n') !== body.snippet) {
+    throw new Error('保存的范围与原文不符，请重新绑定')
+  }
+  if (segment.some(row => row.length > 2000) || segment.join('\n').length > 16000) {
+    throw new Error('代码段过长，无法做稳定引用；请选择更短的范围')
+  }
   const start = Math.max(1, line - 4)
-  const end = Math.min(lines.length, line + 4)
+  const end = Math.min(lines.length, last + 4)
   const window = []
   for (let index = start; index <= end; index += 1) window.push({ n: index, text: lines[index - 1] })
   return {
     path: target.rel,
+    ...(body.endLine ? { endLine:last } : {}),
     line,
     start,
     end,
@@ -395,7 +445,7 @@ async function readProjectSnippet(workspaceRoot, body) {
     revision,
     relocated,
     drifted: false,
-    snippet: lines[line - 1],
+    snippet: lines.slice(line - 1, last).join('\n'),
     lines: window,
   }
 }
@@ -453,30 +503,43 @@ async function hostFingerprint(ctx, agent) {
  * @returns {Promise<object[]>} 补全后的引用。
  */
 async function enrichProjectRefs(workspaceRoot, raw) {
-  const wanted = normalizeRefs(raw, { limit: 20 })
+  const wanted = normalizeRefs(raw, { limit: 50 })
+  if (raw != null && (!Array.isArray(raw) || wanted.length !== raw.length
+    || raw.some(ref => ref.endLine != null && (!Number.isInteger(ref.endLine) || ref.endLine < ref.line)))) {
+    throw new Error('无效的代码引用')
+  }
+  const source = sourceReader(workspaceRoot)
   const out = []
   for (const ref of wanted) {
-    const snippet = await readProjectSnippet(workspaceRoot, { path: ref.path, line: ref.line })
-    // 取最靠近目标行的两行做锚点。readProjectSnippet 的 before 顺序是最早→最近，
-    // 所以先按行号升序收集再取尾部，不能从头截前两行。
+    const snippet = resolveSnippet(await source(ref.path), ref)
+    out.push(refFromSnippet(snippet))
+  }
+  return out
+}
+
+function refKey(ref) {
+  return JSON.stringify([ref.path, ref.line, ref.endLine ?? ref.line])
+}
+
+function refFromSnippet(snippet) {
+    // 上下文必须紧邻范围，且可由 normalizeRefs 无损保存。
     const before = snippet.lines
       .filter((row) => row.n < snippet.line)
       .map((row) => row.text)
       .slice(-2)
     const after = snippet.lines
-      .filter((row) => row.n > snippet.line)
+      .filter((row) => row.n > (snippet.endLine ?? snippet.line))
       .map((row) => row.text)
       .slice(0, 2)
-    out.push({
+    return {
       path: snippet.path,
+      ...(snippet.endLine ? { endLine: snippet.endLine } : {}),
       line: snippet.line,
       revision: snippet.revision,
       snippet: snippet.snippet,
-      ...(before.length > 0 ? { before } : {}),
-      ...(after.length > 0 ? { after } : {}),
-    })
-  }
-  return out
+      ...(before.length && before.every(s => s.length <= 300) ? { before } : {}),
+      ...(after.length && after.every(s => s.length <= 300) ? { after } : {}),
+    }
 }
 
 /**
@@ -485,17 +548,282 @@ async function enrichProjectRefs(workspaceRoot, raw) {
  * @param {object} input - { workspaceRoot, body, originModeId }。
  * @returns {Promise<object>} 操作结果。
  */
-async function projectNoteCommand({ workspaceRoot, body, originModeId = '' }) {
+async function currentSnippet(source, ref) {
+  if (!ref.revision || typeof ref.snippet !== 'string') throw new Error('旧引用缺少定位依据，需重新绑定')
+  return resolveSnippet(await source(ref.path), ref)
+}
+
+// Derived positions are never written back by preview or lookup.
+async function locateConstraints(workspaceRoot, notes) {
+  const source = sourceReader(workspaceRoot)
+  const located = []
+  for (const note of notes) {
+    if (note.kind !== 'constraint' || !note.refs.length) { located.push(note); continue }
+    const locations = []
+    for (const ref of note.refs) {
+      try {
+        const { path, line, endLine } = await currentSnippet(source, ref)
+        locations.push({ path, line, ...(endLine ? { endLine } : {}) })
+      } catch { locations.push({ path: ref.path, stale: true }) }
+    }
+    located.push({ ...note, locations })
+  }
+  return located
+}
+
+async function lookupConstraints(workspaceRoot, current, body) {
+  const path = String(body.path ?? '').trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
+  const candidates = current.filter(n => n.kind === 'constraint' && (n.status === undefined || n.status === 'approved') && n.refs.some(r => r.path === path))
+  const read = sourceReader(workspaceRoot)
+  let file
+  try { file = await read(path) } catch (error) {
+    if (!candidates.length) throw error
+    return { notes: [], stale: candidates.map(n => n.id) }
+  }
+  const start = body.line ?? 1, end = body.endLine ?? (body.line == null ? file.lines.length : start)
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > file.lines.length) {
+    throw new Error('查询范围超出文件')
+  }
+  const notes = [], stale = new Set()
+  for (const n of candidates) {
+    const matches = []
+    for (const ref of n.refs.filter(r => r.path === path)) {
+      try {
+        const snippet = await currentSnippet(read, ref)
+        if (snippet.line <= end && (snippet.endLine ?? snippet.line) >= start) matches.push(refFromSnippet(snippet))
+      } catch { stale.add(n.id) }
+    }
+    if (matches.length) notes.push({ id: n.id, title: n.title, body: n.body, enabled: n.enabled, ...(n.reason ? { reason: n.reason } : {}), refs: matches })
+  }
+  return { notes, stale: [...stale] }
+}
+
+/**
+ * 复盘提案的落盘格式：去重只看标题与正文，换行/空白/NFC 归一后比较。
+ *
+ * @param {unknown} value - 标题或正文。
+ * @returns {string} 比较键。
+ */
+function retroKey(value) {
+  return String(value ?? '')
+    .normalize('NFC')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * 复盘里的引用先校验再进锁；校验失败就丢掉引用，约束本身仍可保存。
+ *
+ * @param {string} workspaceRoot - 工作区。
+ * @param {object[]} constraints - 评审器给出的约束。
+ * @returns {Promise<object[]>} 带可信引用的约束。
+ */
+async function prepareRetroConstraints(workspaceRoot, constraints) {
+  const out = []
+  for (const entry of Array.isArray(constraints) ? constraints : []) {
+    let refs = []
+    if (Array.isArray(entry?.refs) && entry.refs.length) {
+      try { refs = await enrichProjectRefs(workspaceRoot, entry.refs) } catch { refs = [] }
+    }
+    out.push({ ...entry, refs })
+  }
+  return out
+}
+
+/**
+ * 在提交锁内复核复盘开关。
+ *
+ * 配置和便签是两份文件，无法把两把锁合成一把；但至少在真正写 notes 的
+ * 回调里再读一次开关，缩小“评估完成后用户关掉开关”的窗口。配置损坏或
+ * 项目目录已被删除时返回 false，绝不继续写。
+ */
+function retroEnabledOnDisk(workspaceRoot) {
+  try {
+    const path = join(workspaceRoot, PROJECT_DIR, FILES.config)
+    if (lstatSync(path).isSymbolicLink()) return false
+    const raw = readFileSync(path, 'utf8')
+    const checked = validateConfig(JSON.parse(raw))
+    return checked.problems.length === 0 && checked.value.retroEnabled === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 在复盘写盘前同步复核项目总开关。
+ *
+ * `retroEnabled` 只存在项目配置里；项目总开关在插件状态文件里。两者是不同
+ * 文件，不能用同一把锁，但至少要避免「评审排队时用户关掉项目」仍然落盘。
+ *
+ * @param {string} workspaceRoot - 工作区。
+ * @param {string} stateFile - 插件状态文件路径。
+ * @returns {boolean} 总开关是否仍开启。
+ */
+function projectEnabledOnDisk(workspaceRoot, stateFile) {
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
+    return parsed?.workspaces?.[workspaceRoot]?.projectEnabled === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 把一次轮末复盘写成项目便签：完成当前目标、追加若干待审目标与约束。
+ *
+ * 所有检查都在便签文件锁内完成：目标必须仍是本轮实际投递的那一版且仍启用；
+ * 已完成才归档；待审项不生效；同一标题或正文在库内/同批内只留一条。
+ *
+ * @param {object} input - { workspaceRoot, ticket, proposal, signal, assertLive }。
+ * @returns {Promise<{ archived: boolean, goals: number, constraints: number }>} 写入结果。
+ */
+async function applyRetro({ workspaceRoot, ticket, proposal, signal, assertLive }) {
+  const now = Date.now()
+  const prepared = await prepareRetroConstraints(workspaceRoot, proposal.constraints)
+  const outcome = await mutateProjectFile(workspaceRoot, FILES.notes, (lockedText) => {
+    signal?.throwIfAborted()
+    // 排队等锁期间可能已经关掉复盘、结束本轮或切走工作区；这些都要在
+    // 真正写盘前再确认一次，不能拿评估开始时的状态直接落盘。
+    if (typeof assertLive === 'function') assertLive()
+    const parsed = lockedText === null ? { schemaVersion: 1, notes: [] } : JSON.parse(lockedText)
+    const { notes, problems } = validateNotes(parsed)
+    if (problems.length) throw new Error('项目便签损坏，拒绝覆盖')
+    const goal = ticket.id ? notes.find(n => n.id === ticket.id && n.kind === 'goal') : null
+    if (ticket.id && ticket.completedExplicitly !== true) {
+      if (!goal || goal.enabled === false || goal.status !== 'active' || goal.version !== ticket.version) {
+        throw new Error('目标状态或版本已改变')
+      }
+    }
+    // 显式 complete 已经归档过时，goal 可能已经是 done 或找不到；此时不再归档，
+    // 但新草稿仍以它为 previousId，保留「从哪一步来」的链路。找不到又确实是
+    // 用户删掉了目标时，不能凭空续写一条 previousId 为空的目标。
+    const previousGoalId = goal?.id ?? ''
+    const goalMissing = ticket.id !== undefined && ticket.id !== null && !goal
+    const noSuccessor = ticket.final === true
+    let archived = ''
+    if (goal && goal.status === 'active' && proposal.done === true && proposal.evidence) {
+      Object.assign(goal, { status: 'done', evidence: proposal.evidence, version: goal.version + 1, updatedAt: now })
+      archived = goal.id
+    }
+    const titles = new Set(notes.map(n => retroKey(n.title)))
+    const bodies = new Set(notes.map(n => retroKey(n.body)))
+    const addedGoals = []
+    for (const entry of Array.isArray(proposal.goals) ? proposal.goals : []) {
+      if (goalMissing || noSuccessor) break
+      if (addedGoals.length >= 3) break
+      const title = retroKey(entry?.title), body = retroKey(entry?.body), criteria = retroKey(entry?.criteria)
+      if (title === '' || body === '' || criteria === '' || titles.has(title) || bodies.has(body)) continue
+      const note = {
+        id: 'pnote_' + crypto.randomUUID(), kind: 'goal', status: 'draft', previousId: archived || previousGoalId,
+        title: String(entry.title).trim(), body: String(entry.body).trim(), criteria: String(entry.criteria).trim(),
+        source: 'retro', version: 1, policy: 'turn', enabled: true, refs: [], createdAt: now, updatedAt: now,
+      }
+      notes.push(note)
+      addedGoals.push(note.id)
+      titles.add(title)
+      bodies.add(body)
+    }
+    const addedConstraints = []
+    for (const entry of prepared) {
+      if (addedConstraints.length >= 3) break
+      const title = retroKey(entry?.title), body = retroKey(entry?.body), reason = retroKey(entry?.reason)
+      if (title === '' || body === '' || reason === '' || titles.has(title) || bodies.has(body)) continue
+      const note = {
+        id: 'pnote_' + crypto.randomUUID(), kind: 'constraint', status: 'draft',
+        title: String(entry.title).trim(), body: String(entry.body).trim(), reason: String(entry.reason).trim(),
+        source: 'retro', version: 1, policy: 'first', enabled: true, refs: entry.refs ?? [], createdAt: now, updatedAt: now,
+      }
+      notes.push(note)
+      addedConstraints.push(note.id)
+      titles.add(title)
+      bodies.add(body)
+    }
+    if (archived === '' && addedGoals.length === 0 && addedConstraints.length === 0) {
+      return { result: { archived: false, goals: 0, constraints: 0 } }
+    }
+    return {
+      value: { schemaVersion: 1, notes },
+      result: { archived: archived !== '', goals: addedGoals.length, constraints: addedConstraints.length },
+    }
+  })
+  return outcome.result
+}
+
+async function ensureProjectFiles(workspaceRoot, status) {
+  // 只缺文件（例如首次初始化写到一半）可以补；内容损坏仍然必须走恢复。
+  if (status.state === 'damaged' && !missingOnly(status)) return
+  // 首次写设置或首条便签都能建完整项目；只补缺的文件，不覆盖并发写入。
+  // status.files 的键是 config / notes，不是文件名，不能拿 FILES 的值去查。
+  for (const [key, initial] of [['config', emptyConfig()], ['notes', { schemaVersion: 1, notes: [] }]]) {
+    if (status.files[key]?.present === true) continue
+    await mutateProjectFile(workspaceRoot, FILES[key], text => text === null ? { value: initial } : {})
+  }
+}
+
+/**
+ * 判断项目是否只是缺文件（而不是内容损坏）。
+ *
+ * 首次初始化分两次写 config / notes；中途断电或进程被杀会留下半套文件。
+ * 这种状态要允许补缺，否则用户会永远卡在“项目目录损坏”，连开关都打不开。
+ *
+ * @param {object} status - inspectProject 的结果。
+ * @returns {boolean} 是否只是缺文件。
+ */
+function missingOnly(status) {
+  return status?.state === 'damaged'
+    && Array.isArray(status.missing) && status.missing.length > 0
+    && Array.isArray(status.problems) && status.problems.length === 1
+    && String(status.problems[0]).startsWith('缺少文件：')
+}
+
+async function initForFirstNote(workspaceRoot, status) {
+  await ensureProjectFiles(workspaceRoot, status)
+}
+
+function constraintReason(value) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('请写明误改会造成问题的原因')
+  return value.trim()
+}
+
+async function projectNoteCommand({ workspaceRoot, body, originModeId = '', assertDelivery }) {
   const status = await inspectProject(workspaceRoot)
   if (status.state === 'damaged') throw new Error('项目目录损坏，拒绝覆盖')
   const current = status.files.notes?.value?.notes ?? []
   const action = String(body.action ?? 'list')
+  if (action === 'lookup') return lookupConstraints(workspaceRoot, current, body)
   if (action === 'list') return { notes: current }
   const now = Date.now()
   const id = String(body.id ?? '')
+  if (action === 'complete') {
+    if (typeof assertDelivery !== 'function') throw new Error('没有本轮目标的投递记录')
+    const result = await mutateProjectFile(workspaceRoot, FILES.notes, raw => {
+      assertDelivery() // 在拿到文件锁后再确认：排队时可能已经取消或切换了轮次。
+      const { notes, problems } = validateNotes(JSON.parse(raw))
+      if (problems.length) throw new Error('项目便签损坏，拒绝覆盖')
+      const target = notes.find(n => n.id === id && n.kind === 'goal')
+      if (!target?.enabled || target.status !== 'active' || target.version !== body.expectedVersion) throw new Error('目标状态或版本已改变')
+      const evidence = typeof body.evidence === 'string' ? body.evidence.trim() : ''
+      if (!evidence) throw new Error('缺少完成依据')
+      let next
+      if (body.final !== true) {
+        if (![body.title, body.body, body.criteria].every(s => typeof s === 'string' && s.trim())) throw new Error('下一步需要标题、正文和验收条件')
+        next = {
+          id: 'pnote_' + crypto.randomUUID(), kind: 'goal', status: 'draft', previousId: id,
+          title: body.title.trim(), body: body.body.trim(), criteria: body.criteria.trim(),
+          source: 'ai', version: 1, policy: 'turn', enabled: true, refs: [], createdAt: now, updatedAt: now,
+        }
+        notes.push(next)
+      }
+      Object.assign(target, { status: 'done', evidence, version: target.version + 1, updatedAt: now })
+      return { value: { schemaVersion: 1, notes }, result: { note: next ?? target } }
+    })
+    return result.result
+  }
   if (action === 'create') {
     const title = String(body.title ?? '').trim()
-    const text = String(body.body ?? '').trim()
+    const text = typeof body.body === 'string' ? body.body.trim() : ''
     if (title === '') throw new Error('项目便签标题不能为空')
     if (text === '') throw new Error('项目便签正文不能为空')
     const refs = await enrichProjectRefs(workspaceRoot, body.refs)
@@ -504,15 +832,18 @@ async function projectNoteCommand({ workspaceRoot, body, originModeId = '' }) {
       kind: ['constraint', 'goal', 'decision', 'context'].includes(body.kind) ? body.kind : 'constraint',
       title,
       body: text,
+      ...(body.kind === 'goal' ? {} : { reason: constraintReason(body.reason) }),
       policy: 'first',
       version: 1,
       enabled: true,
       source: 'ai',
+      ...(body.kind === 'goal' ? {status:'draft',criteria:String(body.criteria ?? '')} : {}),
       refs,
       createdAt: now,
       updatedAt: now,
       ...(originModeId === '' ? {} : { originModeId }),
     }
+    await initForFirstNote(workspaceRoot, status)
     const outcome = await mutateProjectFile(workspaceRoot, FILES.notes, (lockedText) => {
       const parsed = lockedText === null ? { schemaVersion: 1, notes: [] } : JSON.parse(lockedText)
       const notes = validateNotes(parsed).notes
@@ -530,9 +861,11 @@ async function projectNoteCommand({ workspaceRoot, body, originModeId = '' }) {
       const notes = validateNotes(parsed).notes
       const at = notes.findIndex((entry) => entry.id === id)
       if (at < 0) throw new Error('没有这张项目便签：' + id)
+      if (notes[at].kind === 'goal' || body.kind === 'goal') throw new Error('目标请通过审核流程修改')
       const note = { ...notes[at] }
       if (body.title !== undefined) note.title = String(body.title).trim()
       if (body.body !== undefined) note.body = String(body.body)
+      if (body.reason !== undefined) note.reason = constraintReason(body.reason)
       if (body.kind !== undefined) note.kind = ['constraint', 'goal', 'decision', 'context'].includes(body.kind) ? body.kind : note.kind
       if (nextRefs !== undefined) note.refs = nextRefs
       if (note.title === '') throw new Error('项目便签标题不能为空')
@@ -548,6 +881,7 @@ async function projectNoteCommand({ workspaceRoot, body, originModeId = '' }) {
     const outcome = await mutateProjectFile(workspaceRoot, FILES.notes, (lockedText) => {
       const parsed = lockedText === null ? { schemaVersion: 1, notes: [] } : JSON.parse(lockedText)
       const notes = validateNotes(parsed).notes
+      if (notes.some(n=>n.id===id && n.kind==='goal')) throw new Error('AI 不可删除目标')
       const next = notes.filter((entry) => entry.id !== id)
       if (next.length === notes.length) throw new Error('没有这张项目便签：' + id)
       return { value: { schemaVersion: 1, notes: next }, result: { deleted: id, notes: next } }
@@ -982,24 +1316,34 @@ export async function apply(ctx, raw = {}) {
     const state = await read()
     const record = state.workspaces[workspaceRoot]
     if (record === undefined || record.projectEnabled !== true) {
-      return { enabled: false, notes: [], skills: [], skillsOverride: false, boundModeId: '', scope: workspaceRoot }
+      return { enabled: false, notes: [], skills: [], skillsOverride: false, retroEnabled: false, boundModeId: '', scope: workspaceRoot }
     }
     const status = await inspectProject(workspaceRoot)
     if (status.state === 'absent') {
-      return { enabled: true, missing: true, notes: [], skills: [], skillsOverride: false, boundModeId: '', scope: workspaceRoot }
+      return { enabled: true, missing: true, notes: [], skills: [], skillsOverride: false, retroEnabled: false, boundModeId: '', scope: workspaceRoot }
+    }
+    if (status.state === 'damaged' && !missingOnly(status)) {
+      // 损坏就如实报，绝不拿旧缓存装作正常。
+      return { enabled: true, damaged: true, problems: status.problems, notes: [], skills: [], skillsOverride: false, retroEnabled: false, boundModeId: '', scope: workspaceRoot }
     }
     if (status.state === 'damaged') {
-      // 损坏就如实报，绝不拿旧缓存装作正常。
-      return { enabled: true, damaged: true, problems: status.problems, notes: [], skills: [], skillsOverride: false, boundModeId: '', scope: workspaceRoot }
+      // 只有缺文件：当成可补全的 missing，而不是把用户挡在恢复流程里。
+      const config = status.files.config?.value ?? emptyConfig()
+      return {
+        enabled: true, missing: true, notes: [], config,
+        skills: config.skills, skillsOverride: config.skillsOverride,
+        retroEnabled: config.retroEnabled === true, boundModeId: '', scope: workspaceRoot,
+      }
     }
     const config = status.files.config?.value ?? emptyConfig()
     const notes = status.files.notes?.value?.notes ?? []
     return {
       enabled: true,
       config,
-      notes,
+      notes: await locateConstraints(workspaceRoot, notes),
       skills: config.skills,
       skillsOverride: config.skillsOverride,
+      retroEnabled: config.retroEnabled === true,
       scope: workspaceRoot,
       revisions: {
         config: status.files.config?.revision ?? '',
@@ -1130,7 +1474,7 @@ export async function apply(ctx, raw = {}) {
     const mode = resolveMode(state, undefined)
     // 解析不到工作区时不要把这个「全局回退」写进会话缓存：等 agent 出现后
     // 还要重新按项目绑定解析，缓存会把错误答案钉住。
-    return { state, mode, workspace: '', project: { enabled: false, notes: [], skills: [], skillsOverride: false, boundModeId: '', scope: '' } }
+    return { state, mode, workspace: '', project: { enabled: false, notes: [], skills: [], skillsOverride: false, retroEnabled: false, boundModeId: '', scope: '' } }
   }
 
   /**
@@ -1168,12 +1512,45 @@ export async function apply(ctx, raw = {}) {
 
   // 来源便签的两个运行时出口：工具声明在 agent 作用域里挂影子；工作区指令
   // 在 pre-step 里替换宿主注入的那条消息。两者都只在内存里生效。
+  let projectNoteTool = null
+  const INTERNAL_PRESET_IDS = new Set([GENERATOR_PRESET, PROBE_PRESET, LABELER_PRESET, GOAL_PRESET])
+  const presetOfAgent = (agent) => String(
+    agent?.session?.header?.agentPreset
+      ?? agent?.session?.header?.meta?.agentPreset
+      ?? agent?.session?.meta?.agentPreset
+      ?? '',
+  )
+  const projectNoteExtraTools = (agent) => {
+    const id = String(agent?.session?.id ?? agent?.id ?? '')
+    if (id === '' || isOwn(id) || INTERNAL_PRESET_IDS.has(presetOfAgent(agent)) || projectNoteTool === null) return []
+    return [projectNoteTool]
+  }
+  const ptcRootFor = (agent) => {
+    try {
+      const tools = agent?.ctx?.tools
+      const root = tools?.selectRoot?.(agent)
+      if (root === undefined || root === null) return undefined
+      if (typeof root.include !== 'function' || typeof root.bindings !== 'function') return undefined
+      return root
+    } catch {
+      return undefined
+    }
+  }
+  let projectNoteRootOff = null
+  const releaseProjectNoteRoot = () => {
+    const off = projectNoteRootOff
+    projectNoteRootOff = null
+    if (off === null) return
+    try { off() } catch (error) { log('project_note 根注册回收失败：' + messageOf(error)) }
+  }
   const sourceTools = createToolOverride({
     ctx,
     store: sources,
     log,
     isOwn,
     modeIdOf: (agent) => modeIdFor(agent?.session?.id ?? agent?.id ?? ''),
+    extraTools: projectNoteExtraTools,
+    onPtcRoot: releaseProjectNoteRoot,
   })
   const sourceInstructions = createInstructionOverride({ store: sources, log })
   ctx.effect(() => () => sourceTools.dispose(), 'plastic-memories: source tools disposal')
@@ -1220,6 +1597,7 @@ export async function apply(ctx, raw = {}) {
     log,
     isOwn,
   })
+
   // 门控必须真的挂上：只写逻辑不安装，技能开关在运行时就是个摆设。
   // agent/created 覆盖此后创建的每个 agent；启动时再补一遍已存在的。
   ctx.effect(
@@ -1312,30 +1690,26 @@ export async function apply(ctx, raw = {}) {
       if (status.state === 'damaged') {
         throw new Error('项目目录损坏，拒绝覆盖')
       }
-      const existing = status.files.notes?.value?.notes ?? []
-      const now = Date.now()
-      const ids = []
-      const notes = [...existing]
+      // 从历史直接生成项目约束时，项目可能还没有 .plame/。不能只建 notes.json：
+      // inspectProject 会把“缺 config”判成 damaged，下一次写入就全被拒绝。
+      // 复用同一个补缺函数，并发首写时由文件锁决定，不覆盖已经出现的文件。
+      if (status.state === 'absent') await ensureProjectFiles(workspaceRoot, status)
+      // 手动提炼也必须有原因；引用是可选参数，能校验就带上，校验失败就留空。
+      const now = Date.now(), added = []
       for (const candidate of candidates) {
-        const id = 'pnote_' + Math.random().toString(16).slice(2, 10)
-        ids.push(id)
-        notes.push({
-          id,
-          kind: 'constraint',
-          title: candidate.title,
-          body: candidate.body,
-          policy: 'first',
-          version: 1,
-          enabled: true,
-          source: 'ai',
-          refs: [],
-          createdAt: now,
-          updatedAt: now,
-          originModeId,
+        let refs = []
+        try { refs = await enrichProjectRefs(workspaceRoot, candidate.refs) } catch { refs = [] }
+        added.push({
+          id: 'pnote_' + crypto.randomUUID(), kind: 'constraint', title: candidate.title,
+          body: candidate.body, reason: constraintReason(candidate.reason), refs, policy: 'first',
+          version: 1, enabled: true, source: 'ai', createdAt: now, updatedAt: now, originModeId,
         })
       }
-      await writeProjectFile(workspaceRoot, FILES.notes, { schemaVersion: 1, notes })
-      return { ids }
+      const result = await mutateProjectFile(workspaceRoot, FILES.notes, raw => {
+        const current = raw === null ? [] : validateNotes(JSON.parse(raw)).notes
+        return { value: { schemaVersion: 1, notes: [...current, ...added] }, result: { ids: added.map(n => n.id) } }
+      })
+      return result.result
     },
   })
   ctx.effect(() => () => generator.close(), 'plastic-memories: generator teardown')
@@ -1385,6 +1759,21 @@ export async function apply(ctx, raw = {}) {
 
   // --- 注入 -----------------------------------------------------------------
 
+  const goalTurns = new Map(), reviewingGoals = new Set(), shutdown = new AbortController()
+  const reviewPreset = await registerGeneratorPreset(ctx, log, {
+    id: GOAL_PRESET, name: '项目目标审核助手', order: 1003,
+    description: '只检查本轮结果，不使用工具、不批准目标。', prefix: '仅依据给出的验收条件与结果返回 JSON。',
+  })
+  ctx.effect(() => () => { shutdown.abort(); goalTurns.clear(); reviewPreset.dispose?.() }, 'plastic-memories: goal review cleanup')
+  ctx.effect(() => ctx.on('session/event', (session, event) => {
+    const ticket = goalTurns.get(session.id)
+    if (ticket && event.type === 'turn/end' && event.data.turn === ticket.turn) goalTurns.delete(session.id)
+  }), 'plastic-memories: forget ended goal turns')
+  function checkTicket(sid, ticket, root, body, signal) {
+    if (shutdown.signal.aborted || signal?.aborted || ticket?.signal?.aborted) throw new Error('目标完成操作已取消')
+    if (!ticket?.messageId || goalTurns.get(sid) !== ticket || ticket.workspaceRoot !== root ||
+      ticket.id !== body.id || ticket.version !== body.expectedVersion) throw new Error('本轮未收到这个目标版本，不能完成')
+  }
   ctx.effect(
     () =>
       ctx.on('agent/pre-step', async (payload, next) => {
@@ -1437,14 +1826,31 @@ export async function apply(ctx, raw = {}) {
         }
 
         try {
-          const { state, mode, project } = resolved ?? await modeFor(workspaceRoot)
+          const { state, mode, project: current } = resolved ?? await modeFor(workspaceRoot)
+          let ticket = goalTurns.get(sessionId)
+          if (!ticket || ticket.turn !== payload.turn || ticket.workspaceRoot !== workspaceRoot) {
+            const initial = payload.step === 1 && current?.enabled && current.notes?.find(n => n.kind === 'goal' && n.status === 'active' && n.enabled)
+            ticket = {
+              workspaceRoot, turn: payload.turn, id: initial?.id, version: initial?.version, signal: payload.signal,
+              // 复盘模式在轮次开始时冻结：中途改开关不能把这一轮变成另一种收尾方式。
+              retro: current?.retroEnabled === true,
+            }
+            goalTurns.set(sessionId, ticket)
+          }
+          const project = goalForTurn(current, ticket)
+          // 本轮是否按复盘注入，用「轮初票据 ∩ 当前开关」：轮中打开从下一轮
+          // 生效，轮中关闭立即停止注入；不能只按实时开关，否则票据仍是关闭态，
+          // 投递了锚点却永远不会复盘。
+          const previewProject = project === null || project === undefined
+            ? project
+            : { ...project, retroEnabled: ticket.retro === true && project.retroEnabled === true }
           const preview = previewPayload({
             state,
             modeId: mode.id,
             sessionId,
             turn: payload.turn,
             step: payload.step,
-            project,
+            project: previewProject,
             ledger,
           })
           if (preview === null) return handled
@@ -1457,7 +1863,22 @@ export async function apply(ctx, raw = {}) {
 
           // 先把消息构造出来，再记账：memoryMessage 抛错时不能留下「已投递」记录，
           // 否则下一次会因为账本里那条记录被跳过。
+          const projectIds = new Set([...(current?.notes ?? []).map(n => n.id), 'project-marker'])
+          const touchesProject = ticket.retro === true && preview.entries.some(e => projectIds.has(e.noteId))
+          // 装配期间用户可能已经关掉项目或项目记忆；写入请求前再读一次磁盘，
+          // 不能拿 await next() 前的内存开关继续追加项目便签。
+          if (touchesProject && (!projectEnabledOnDisk(workspaceRoot, file) || !retroEnabledOnDisk(workspaceRoot))) {
+            return handled
+          }
           const message = memoryMessage(preview.text)
+          const deliveredGoal = ticket.id && preview.entries.some(e => e.noteId === ticket.id && e.version === ticket.version)
+          const deliveredProject = ticket.retro === true && preview.entries.some(e => projectIds.has(e.noteId))
+          // 一轮可能分多步注入。复盘要看整轮，锚点必须留在第一次投递上；
+          // 后续步骤覆盖 messageId 会把前面的失败和用户输入切掉。
+          if ((deliveredGoal || deliveredProject) && !ticket.messageId) {
+            ticket.messageId = message.id
+            ticket.messageText = preview.text
+          }
           commitDelivery(ledger, preview.entries)
           return { ...handled, messages: [...handled.messages, message] }
         } catch (error) {
@@ -1468,6 +1889,64 @@ export async function apply(ctx, raw = {}) {
     'plastic-memories: injection',
   )
 
+  // 宿主在 turn/end 前通知。没有本轮已提交的目标消息和正常结束的可见结果，就不评估。
+  ctx.effect(() => ctx.on('agent/turn-stopping', async payload => {
+    const agent = payload.agent, sid = String(agent?.session?.id ?? ''), ticket = goalTurns.get(sid)
+    const reason = payload.reason?.kind ?? payload.reason
+    if (!ticket?.messageId || ticket.turn !== payload.turn || (ticket.attempted && !(ticket.retro === true && ticket.completedExplicitly === true)) || ticket.reviewed || isOwn(sid) || !reviewPreset.ok ||
+      payload.signal?.aborted || (reason && !['done', 'completed', 'stop', 'end_turn'].includes(reason))) return
+    const { workspaceRoot, id, version, retro } = ticket
+    const key = JSON.stringify([workspaceRoot, sid, ticket.turn, id ?? '', version ?? '', retro === true ? 'retro' : 'goal'])
+    if (reviewingGoals.has(key)) return
+    reviewingGoals.add(key)
+    ticket.reviewed = true
+    try {
+      const signal = AbortSignal.any([shutdown.signal, ...(payload.signal ? [payload.signal] : []), AbortSignal.timeout(options.childTimeoutMs ?? 60000)])
+      const readEvents = a => readSessionEvents(ctx, a)
+      const turn = deliveredTurn(await readEvents(agent), ticket)
+      if (!turn?.reviewText) return
+      if (retro === true) {
+        const project = await projectFor(workspaceRoot)
+        if (project.retroEnabled !== true) return
+        const goal = id ? project.notes?.find(n => n.kind === 'goal' && n.enabled && n.id === id && n.version === version && n.status === 'active') : null
+        // 显式 complete 已经把目标归档时，goal 会是 null；这不是状态被改，
+        // 仍要继续复盘并生成后续草稿。只有「没显式完成却找不到目标」才中止。
+        if (id && !goal && ticket.completedExplicitly !== true) return
+        const constraints = (project.notes ?? []).filter(n => n.kind === 'constraint'
+          && n.enabled !== false && (n.status === undefined || n.status === 'approved'))
+        const proposal = await assessRetro({
+          agents: safeService(ctx, 'agents'), ownSessions, selection: generator.defaultSelection(),
+          cwd: workspaceRoot, goal: goal ?? null, constraints, reviewText: turn.reviewText, signal, readEvents,
+        })
+        if (proposal === null) return
+        // 评估期间用户可能已经关掉复盘、关闭项目或结束本轮；写盘前再取一次
+        // 活状态，真正的“最后一关”在 applyRetro 的文件锁里。
+        if ((await projectFor(workspaceRoot)).retroEnabled !== true) return
+        await applyRetro({
+          workspaceRoot, ticket, proposal, signal,
+          assertLive: () => {
+            if (goalTurns.get(sid) !== ticket) throw new Error('本轮已结束，不再写入复盘')
+            if (!projectEnabledOnDisk(workspaceRoot, file)) throw new Error('项目管理已关闭，不再写入复盘')
+            if (!retroEnabledOnDisk(workspaceRoot)) throw new Error('项目记忆复盘已关闭')
+          },
+        })
+        return
+      }
+      const liveGoal = async () => (await projectFor(workspaceRoot)).notes?.find(n => n.kind === 'goal' && n.enabled && n.id === id && n.version === version && n.status === 'active')
+      const goal = await liveGoal()
+      if (!goal) return
+      const proposal = await assessGoal({ agents: safeService(ctx, 'agents'), ownSessions, selection: generator.defaultSelection(),
+        cwd: workspaceRoot, goal, reviewText: turn.reviewText, signal, readEvents })
+      if (!proposal || !await liveGoal()) return
+      const body = { ...proposal, action: 'complete', id, expectedVersion: version }
+      const assertDelivery = () => {
+        checkTicket(sid, ticket, workspaceRoot, body, signal)
+        if (ticket.attempted) throw new Error('本轮已显式提交，不再补判')
+      }
+      await projectNoteCommand({ workspaceRoot, body, assertDelivery })
+    } catch (error) { log('目标评估未写入：' + messageOf(error)) }
+    finally { reviewingGoals.delete(key) }
+  }), 'plastic-memories: goal review')
   // 自动生成已移除：便签只由用户手动创建 / 手动从轮次生成，不再在每轮结束时
   // 偷偷排队。历史 AI 标签与上游探测走各自的隔离路径，不受这里影响。
 
@@ -1554,27 +2033,32 @@ export async function apply(ctx, raw = {}) {
   // AI 先读代码，再把 title/body/path:line 一起交进来；引用由服务端读文件校验
   // 并保存上下文，模型不需要自己维护 snippet / revision。
   ctx.inject(['tools'], (scoped) => {
-    const off = scoped.tools.register({
+    projectNoteTool = {
       name: 'project_note',
-      description: '维护当前工作区的项目便签（.plame/notes.json）。项目便签是长期约束/决定/背景，不随单轮对话消失。写之前先 action=list 查重；标题和正文由你根据用户提示与源码事实写，refs 用工作区相对路径和从 1 起的行号，服务端会校验并保存原文。项目记忆未启用或项目目录损坏时会拒绝。',
+      // Deep PTC 等带工具目录的预设默认把外部插件工具折叠进 deep_ptc_tools，
+      // 项目便签是每轮都要读的约束入口，标记常驻后才会直接出现在 PTC SDK 里。
+      resident: true,
+      description: '维护当前工作区的项目便签（.plame/notes.json）。项目便签是长期约束/决定/背景，不随单轮对话消失。写之前先 list 查重；新建约束须用 body 说明误改风险、reason 解释原因；refs 是可选参数，能确认位置时再传。改源码前用 lookup(path,line,endLine) 查看约束。完成当前已批准目标后调用 complete(id,expectedVersion,evidence,title,body,criteria) 归档并提交下一步草稿；无后续目标才传 final=true。项目记忆复盘模式开启时仍允许 complete，轮末复盘会继续补齐新目标与约束。草稿必须由用户批准。标题和正文由你根据用户提示与源码事实写，refs 用工作区相对路径和从 1 起的行号，服务端会校验并保存原文。项目记忆未启用或项目目录损坏时会拒绝。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['list', 'create', 'update', 'delete'] },
+          action: { type: 'string', enum: ['list', 'lookup', 'create', 'update', 'delete','complete'] },
+          path:{type:'string'}, line:{type:'integer'}, endLine:{type:'integer'}, expectedVersion:{type:'integer'}, criteria:{type:'string'}, evidence:{type:'string'}, final:{type:'boolean'},
           id: { type: 'string', description: 'update/delete 的目标便签 id' },
           title: { type: 'string', description: '一句话标题；create 必填' },
           body: { type: 'string', description: '要长期保留的正文；create 必填' },
           kind: { type: 'string', enum: ['constraint', 'goal', 'decision', 'context'], description: '便签类型，默认 constraint' },
+          reason: { type: 'string', description: '误改为什么会出问题；新建约束必填' },
           refs: {
             type: 'array',
-            description: '代码引用；只写路径与行号，服务端补全 snippet',
+            description: '可选的代码引用；只写路径与行号，服务端补全 snippet',
             items: {
               type: 'object',
               additionalProperties: false,
               properties: {
                 path: { type: 'string' },
-                line: { type: 'integer' },
+                line: { type: 'integer' }, endLine:{type:'integer'},
               },
               required: ['path', 'line'],
             },
@@ -1613,12 +2097,41 @@ export async function apply(ctx, raw = {}) {
         if (state.workspaces[workspaceRoot]?.projectEnabled !== true) {
           throw new Error('项目记忆未启用；先打开项目总开关')
         }
+        // 本轮开始后用户关掉项目记忆时，同一个 ticket 仍然存在；必须在归档前
+        // 复核开关，否则“关闭只影响下一轮”会变成关闭后还能提交。
+        if (args?.action === 'complete' && !retroEnabledOnDisk(workspaceRoot)) {
+          throw new Error('项目记忆已关闭，不能归档目标')
+        }
         await ensureWatched(workspaceRoot)
+        let assertDelivery
+        let completeTicket
+        if (args?.action === 'complete') {
+          completeTicket = goalTurns.get(sessionId)
+          // 显式 complete 仍然允许，但它不再是唯一的收尾路径：标记 attempted 后
+          // 轮末复盘仍会跑（见 turn-stopping），所以不会绕过新目标/约束的生成。
+          if (completeTicket) completeTicket.attempted = true
+          assertDelivery = () => {
+            checkTicket(sessionId, completeTicket, workspaceRoot, args, exec.signal)
+            // 排队等 notes 锁期间用户可能关掉项目或复盘；锁内再复核一次，
+            // 不能拿进入工具时读到开关放行归档。
+            if (!projectEnabledOnDisk(workspaceRoot, file)) throw new Error('项目管理已关闭，不能归档目标')
+            if (!retroEnabledOnDisk(workspaceRoot)) throw new Error('项目记忆已关闭，不能归档目标')
+          }
+          assertDelivery()
+          if (!deliveredTurn(await readSessionEvents(ctx, agent), completeTicket)) throw new Error('没有本轮实际收到目标的消息记录')
+        }
         const result = await projectNoteCommand({
-          workspaceRoot,
+          workspaceRoot, assertDelivery,
           body: args ?? {},
           originModeId: modeIdFor(sessionId),
         })
+        // 只有真正写成功才记下，供轮末复盘区分「用户已显式完成」与「目标被别人改掉」。
+        // final=true 表示明确不要后继目标，轮末只允许补约束草稿。
+        if (completeTicket) {
+          completeTicket.completedExplicitly = true
+          completeTicket.final = args.final === true
+        }
+        if (args.action === 'lookup' || args.action === 'list') return {ok:true,text:JSON.stringify(result)}
         if (args.action === 'delete') {
           return { ok: true, text: '已删除项目便签 ' + result.deleted }
         }
@@ -1634,9 +2147,19 @@ export async function apply(ctx, raw = {}) {
           text: '已写入项目便签 ' + note.title + ' (' + note.id + ')' + (note.refs?.length ? '，含 ' + note.refs.length + ' 处代码引用' : ''),
         }
       },
-    })
+    }
+    // 根注册只留给没有 agent 工具作用域的旧宿主/测试替身；真实 web 的 agent
+    // 都有自己的 tools 作用域，native 由 tool-override 直接注册，PTC 由 binding
+    // provider 注入。这样根注册不会在 PTC 根建立前被快照进去，按 agent 的禁用
+    // 也不会失效。
+    const knownAgents = (() => { try { return typeof ctx.agents?.list === 'function' ? ctx.agents.list() : [] } catch { return [] } })()
+    const hasPtcAgent = knownAgents.some((agent) => ptcRootFor(agent) !== undefined)
+    const needsRootFallback = knownAgents.length > 0 && knownAgents.some((agent) => agent?.ctx?.tools === undefined)
+    projectNoteRootOff = needsRootFallback && !hasPtcAgent ? scoped.tools.register(projectNoteTool) : () => {}
+    // 工具定义到这里才可用，之前创建的 agent 由这里补一次刷新。
+    void refreshToolAgents([...agentById.values()]).catch((error) => log('project_note 补装刷新失败：' + messageOf(error)))
     return () => {
-      try { off?.() } catch { /* 已释放 */ }
+      releaseProjectNoteRoot()
     }
   }, 'plastic-memories: project note tool')
 
@@ -1742,9 +2265,11 @@ async function readSessionEvents(ctx, agent) {
   const query = safeService(ctx, 'sessionQuery')
   if (query !== undefined && typeof query.observeSession === 'function') {
     try {
-      const observation = await query.observeSession(sessionId)
-      const events = observation?.events ?? observation?.snapshot?.events
-      if (Array.isArray(events)) return events
+      const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
+      try {
+        const events = observation?.events ?? observation?.snapshot?.events
+        if (Array.isArray(events)) return events
+      } finally { observation?.[Symbol.dispose]?.() }
     } catch {
       // 退回快照路径。
     }
@@ -1760,58 +2285,6 @@ async function readSessionEvents(ctx, agent) {
     }
   }
   return null
-}
-
-/**
- * 从宿主会话日志里取一个已结束的轮次。
- *
- * @param {object} ctx - 宿主上下文。
- * @param {object} agent - 该轮所属的 agent。
- * @param {number} turn - 轮次编号。
- * @returns {Promise<object|null>} 轮次记录，或 null。
- */
-async function readFinishedTurn(ctx, agent, turn) {
-  // 事件来源按宿主真实契约取：dsh-session:1739 的 snapshotEvents() 已标注 deprecated
-  // 且禁止新调用，推荐路径是 sessionQuery.observeSession(id) 返回的 observation lease。
-  // 两条都试，都拿不到就如实返回 null，不猜别的形状。
-  const events = await readSessionEvents(ctx, agent)
-  if (!Array.isArray(events)) return null
-
-  const messages = []
-  let open = false
-  let seen = false
-
-  for (const event of events) {
-    if (event?.type === 'turn/start' && event.data?.turn === turn) {
-      open = true
-      seen = true
-      continue
-    }
-    if (event?.type === 'turn/end' && event.data?.turn === turn) {
-      open = false
-      continue
-    }
-    if (!seen || !open) continue
-    if (event?.type === 'user/message') {
-      messages.push({ role: 'user', content: textOf(event.data?.message?.content ?? event.data?.content) })
-    } else if (event?.type === 'assistant/message') {
-      messages.push({ role: 'assistant', content: textOf(event.data?.message?.content ?? event.data?.content) })
-    } else if (event?.type === 'tool/result') {
-      messages.push({ role: 'tool', content: '' })
-    }
-  }
-
-  if (!seen) return null
-  // 注意这里不能要求「已经看到 turn/end」。宿主的 `agent/turn-stopping` 是在
-  // turn/end 之前派发的（dsh-agent-loop/lib/index.js:806 的 dispatch.serial 在
-  // :836 的 finally 之前），所以按 turn/end 判终态会永远判成 open，自动生成永远
-  // 被跳过。判据改为：这一轮已经开始，且已经有 assistant 的落点。
-  const hasAssistant = messages.some((message) => message.role === 'assistant')
-  // `open` 必须与 status 一致：submit() 会按 `open === true` 把这一轮当成未结束丢掉
-  // （lib/generator.mjs:455）。宿主的 turn-stopping 早于 turn/end，所以这里以
-  // 「已有 assistant 落点」判定可生成，并如实把 open 置为 false。
-  if (!hasAssistant) return { turn, status: 'open', open: true, messages }
-  return { turn, status: 'done', open: false, messages }
 }
 
 /**
@@ -1970,6 +2443,24 @@ function exposeService(ctx, api) {
   }
 
   /**
+   * 按面板的显示顺序列出所有便签行（含组合成员）。
+   *
+   * @param {object} state - 状态。
+   * @param {string} modeId - 当前模式。
+   * @returns {object[]} 已排序的列表行。
+   */
+  const displayNoteRows = (state, modeId) => {
+    const top = topLevel(state)
+    const slot = new Map(top.map((row, index) => [row.kind + ':' + row.id, index]))
+    return orderedNotes(state)
+      .map((note) => {
+        const loose = slot.has('note:' + note.id)
+        return Object.assign(noteRow(note, state, modeId), { topIndex: loose ? slot.get('note:' + note.id) : null })
+      })
+      .sort(compareNoteRows)
+  }
+
+  /**
    * 组装面板快照。
    *
    * @param {object} body - 请求体。
@@ -1991,13 +2482,10 @@ function exposeService(ctx, api) {
     const skills = skillReport(state, mode.id, installed)
 
     // 面板的顶层列表只有两类行：组合和散装便签。这里把真实的顶层序列算成序号发给
-    // 面板，面板照着序号把分页来的便签插进组合之间。
+    // 面板，面板照着序号把分页来的便签插进组合之间。分页本身按显示顺序切：
+    // 启用的便签无论原来沉多深，都会出现在第一页。
     const top = topLevel(state)
-    const slot = new Map(top.map((row, index) => [row.kind + ':' + row.id, index]))
-    const allRows = orderedNotes(state).map((note) => {
-      const loose = slot.has('note:' + note.id)
-      return Object.assign(noteRow(note, state, mode.id), { topIndex: loose ? slot.get('note:' + note.id) : null })
-    })
+    const allRows = displayNoteRows(state, mode.id)
 
     const groupRows = top.flatMap((row, index) => {
       if (row.kind !== 'group') return []
@@ -2032,6 +2520,8 @@ function exposeService(ctx, api) {
     if (project.enabled === true && project.damaged !== true) await ensureWatched(workspaceRoot)
 
     const projectNotes = project.notes ?? []
+    const completedGoals = new Map(projectNotes.filter(n => n.kind === 'goal' && n.status === 'done')
+      .map(n => [n.id, { title: n.title, evidence: n.evidence }]))
     return {
       revision: revision(),
       sourceRevision: sources.revision(),
@@ -2059,20 +2549,29 @@ function exposeService(ctx, api) {
         problems: project.problems ?? [],
         skillsOverride: project.skillsOverride === true,
         skills: project.skills ?? [],
+        retroEnabled: project.retroEnabled === true,
         revisions: project.revisions ?? {},
-        // 项目便签也分页，正文按需取。
+        // 普通便签的正文按需取；待审目标需在点击批准前看到本版本的完整提案。
         notes: pageOf(
           projectNotes.map((note) => ({
             id: note.id,
             kind: note.kind,
+            ...(note.kind === 'goal' ? { status: note.status, criteria: note.criteria, evidence: note.evidence, previousId: note.previousId } : {}),
+            ...(note.kind !== 'goal' && note.status !== undefined ? { status: note.status } : {}),
+            ...(note.status === 'draft' ? { review: {
+              body: note.body,
+              previous: note.kind === 'goal' ? (completedGoals.get(note.previousId) ?? null) : null,
+            } } : {}),
             title: note.title,
             policy: note.policy,
             version: note.version,
             enabled: note.enabled !== false,
-            // 列表需要预览；正文仍靠单条 get 取，避免整库正文进快照。
+            // 保留轻量预览供列表使用。
             preview: String(note.body ?? '').slice(0, 120),
+            ...(note.reason ? { reason: note.reason } : {}),
             // 引用本身很小，直接随列表下发；正文仍靠单条 get 取。
             refs: Array.isArray(note.refs) ? note.refs : [],
+            locations: note.locations ?? [],
           })),
           offset,
           limit,
@@ -2233,7 +2732,7 @@ function exposeService(ctx, api) {
         // 被拖的这一行换位后在显示顺序里的行号，和面板列表的分页是同一个顺序；拖的是
         // 组合时为 -1。面板拿它判断这一行是否落到了已加载的窗口之外，好把窗口拉大到它。
         rowIndex: moved !== undefined && state.notes.includes(moved)
-          ? orderedNotes(state).findIndex((note) => note.id === moved.id)
+          ? displayNoteRows(state, body.modeId).findIndex((note) => note.id === moved.id)
           : -1,
       }
     }, revision)
@@ -2338,6 +2837,9 @@ function exposeService(ctx, api) {
     const sessionId = String(body.session ?? '')
     const agent = agentFor(sessionId)
     const workspaceRoot = await resolveWorkspace(sessionId, agent)
+    if (typeof body.workspace === 'string' && body.workspace !== '' && body.workspace !== workspaceRoot) {
+      throw new Error('工作区已切换，请刷新面板后重试')
+    }
     const action = String(body.action ?? 'status')
 
     if (action === 'toggle') {
@@ -2360,13 +2862,72 @@ function exposeService(ctx, api) {
     const status = await inspectProject(workspaceRoot)
     const state = await read()
     const enabled = state.workspaces[workspaceRoot]?.projectEnabled === true
+
+    if (action === 'open') {
+      if (typeof body.workspace === 'string' && body.workspace !== '' && body.workspace !== workspaceRoot) {
+        throw new Error('工作区已切换，请刷新面板后重试')
+      }
+      if (status.state === 'damaged' && !missingOnly(status)) throw new Error('项目目录损坏，请先走恢复流程')
+      const fresh = await inspectProject(workspaceRoot)
+      if (fresh.state === 'damaged' && !missingOnly(fresh)) throw new Error('项目目录损坏，请先走恢复流程')
+      await ensureProjectFiles(workspaceRoot, fresh)
+      // 补件后必须再查一次：notes 可能在两次检查之间坏掉；此时绝不能
+      // 先写配置或总开关，留下一个看起来成功、实际不可用的项目。
+      const ready = await inspectProject(workspaceRoot)
+      if (ready.state !== 'ok') throw new Error('项目目录不完整，请先走恢复流程')
+      let previousRetro = false
+      const outcome = await mutateProjectFile(workspaceRoot, FILES.config, (lockedText) => {
+        const parsed = lockedText === null ? emptyConfig() : JSON.parse(lockedText)
+        const checked = validateConfig(parsed)
+        if (checked.problems.length) throw new Error('项目配置损坏，拒绝覆盖')
+        previousRetro = checked.value.retroEnabled === true
+        return { value: { ...checked.value, retroEnabled: true }, result: { ...checked.value, retroEnabled: true } }
+      }, { expectedRevision: body.expectedRevision || undefined })
+      // 配置写成功后再提交总开关：配置锁冲突/超时时不能把项目先打开。
+      let stateWritten = false
+      try {
+        if (enabled !== true) {
+          await write((next) => {
+            const current = next.workspaces[workspaceRoot] ?? { projectEnabled: false }
+            next.workspaces[workspaceRoot] = { ...current, projectEnabled: true }
+            return { enabled: true }
+          }, body.revision)
+          stateWritten = true
+          await ensureWatched(workspaceRoot)
+        }
+      } catch (error) {
+        // 总开关没写成时，把刚写下的 retroEnabled 回滚；否则只打开项目管理
+        // 也会意外开始注入项目便签。
+        if (!stateWritten) {
+          await mutateProjectFile(workspaceRoot, FILES.config, (lockedText) => {
+            const parsed = lockedText === null ? emptyConfig() : JSON.parse(lockedText)
+            const checked = validateConfig(parsed)
+            if (checked.problems.length) throw new Error('项目配置损坏，拒绝回滚')
+            return { value: { ...checked.value, retroEnabled: previousRetro }, result: { ...checked.value, retroEnabled: previousRetro } }
+          }, { expectedRevision: outcome.revision }).catch(() => {})
+        }
+        throw error
+      }
+      try { skillGate.invalidate() } catch (error) { log('技能目录失效失败：' + messageOf(error)) }
+      try { announceCatalogRefresh() } catch (error) { log('技能目录刷新失败：' + messageOf(error)) }
+      await refreshToolAgents([...agentById.values()])
+      return { enabled: true, config: outcome.result, retroEnabled: true, revision: outcome.revision }
+    }
+
     if (enabled !== true && action !== 'status') {
       // 关着的时候拒绝一切采集与写入，这是总开关的意义。
       throw new Error('项目管理已关闭，拒绝采集或写入')
     }
 
+    if (status.state === 'damaged' && !missingOnly(status) && action !== 'status' && action !== 'recover') {
+      // 配置或便签损坏时只能看状态或走恢复：不能让“改设置/技能/便签”
+      // 拿默认值覆盖坏文件，那会把仅存的原件也弄丢。
+      throw new Error('项目目录损坏，请先走恢复流程')
+    }
+
     if (action === 'status') return { project: await projectFor(workspaceRoot) }
 
+    if (action === 'lookup') return projectNoteCommand({workspaceRoot,body})
     if (action === 'snippet') {
       return { snippet: await readProjectSnippet(workspaceRoot, body) }
     }
@@ -2374,11 +2935,12 @@ function exposeService(ctx, api) {
     if (action === 'generate') {
       // 只在用户点击时发生；已有可用文件绝不覆盖。
       if (status.state === 'ok') throw new Error('项目文件已存在且可用，不覆盖')
-      if (status.state === 'damaged') throw new Error('项目目录损坏，请先走恢复流程')
+      if (status.state === 'damaged' && !missingOnly(status)) throw new Error('项目目录损坏，请先走恢复流程')
 
       // 先建骨架，再真正去采集与生成；骨架本身不代表生成成功。
-      await writeProjectFile(workspaceRoot, FILES.config, emptyConfig())
-      await writeProjectFile(workspaceRoot, FILES.notes, { schemaVersion: 1, notes: [] })
+      // 用补缺函数而不是直接 writeProjectFile：并发首写时后者会把刚出现的
+      // 文件覆盖掉，前者看到文件已存在就停手。
+      await ensureProjectFiles(workspaceRoot, status)
       await ensureWatched(workspaceRoot)
 
       // 有界采集：范围与预算来自配置，绝不无界扫仓库。
@@ -2434,23 +2996,29 @@ function exposeService(ctx, api) {
     }
 
     if (action === 'settings') {
-      const current = status.files.config?.value ?? emptyConfig()
-      const next = { ...current }
-      // 项目不再绑定记忆预设。旧客户端即使还传 boundModeId 也忽略，不再写回，
-      // 避免把“项目一开就换预设”的旧行为重新激活。
-      if (body.skillsOverride !== undefined) next.skillsOverride = body.skillsOverride === true
-      if (Array.isArray(body.skills)) next.skills = body.skills.filter((s) => typeof s === 'string')
-      if (body.codeScope !== undefined && typeof body.codeScope === 'object') {
-        next.codeScope = { ...current.codeScope, ...body.codeScope }
-      }
-      // 带版本写入：并发改动会得到冲突而不是互相覆盖。
-      await writeProjectFile(workspaceRoot, FILES.config, next, {
-        expectedRevision: body.expectedRevision ?? undefined,
-      })
+      await ensureProjectFiles(workspaceRoot, status)
+      // 必须在配置锁内读取并合并：两个窗口同时打开复盘 / 技能覆盖时，
+      // 不能拿锁外的 status 快照整份写回，否则后写者会抹掉先写者。
+      const outcome = await mutateProjectFile(workspaceRoot, FILES.config, (lockedText) => {
+        const parsed = lockedText === null ? emptyConfig() : JSON.parse(lockedText)
+        const checked = validateConfig(parsed)
+        if (checked.problems.length) throw new Error('项目配置损坏，拒绝覆盖')
+        const current = checked.value
+        const next = { ...current }
+        // 项目不再绑定记忆预设。旧客户端即使还传 boundModeId 也忽略，不再写回，
+        // 避免把“项目一开就换预设”的旧行为重新激活。
+        if (body.skillsOverride !== undefined) next.skillsOverride = body.skillsOverride === true
+        if (Array.isArray(body.skills)) next.skills = body.skills.filter((s) => typeof s === 'string')
+        if (body.retroEnabled !== undefined) next.retroEnabled = body.retroEnabled === true
+        if (body.codeScope !== undefined && typeof body.codeScope === 'object') {
+          next.codeScope = { ...current.codeScope, ...body.codeScope }
+        }
+        return { value: next, result: next }
+      }, { expectedRevision: body.expectedRevision || undefined })
       // 覆盖开关或项目技能列表变了：门控要立刻重收，不然模型还读旧集合。
       try { skillGate.invalidate() } catch (error) { log('技能目录失效失败：' + messageOf(error)) }
       try { announceCatalogRefresh() } catch (error) { log('技能目录刷新失败：' + messageOf(error)) }
-      return { config: next }
+      return { config: outcome.result, revision: outcome.revision }
     }
 
     if (action === 'note') {
@@ -2464,6 +3032,17 @@ function exposeService(ctx, api) {
         return { note }
       }
 
+      if (status.state === 'damaged') throw new Error('项目目录损坏，拒绝覆盖')
+      if (sub === 'update' && body.refsAdd) body.refsAdd = await enrichProjectRefs(workspaceRoot, body.refsAdd)
+      if (sub === 'update' && Array.isArray(body.refsReplace)) {
+        for (const patch of body.refsReplace) [patch.to] = await enrichProjectRefs(workspaceRoot,[patch.to])
+      }
+      const verifiedRefs = sub === 'create' ? await enrichProjectRefs(workspaceRoot, body.refs) : []
+      if (sub === 'create') {
+        if (!String(body.title ?? '').trim() || typeof body.body !== 'string' || !body.body.trim()) throw new Error('项目便签标题与正文不能为空')
+        if (body.kind !== 'goal') constraintReason(body.reason)
+        await initForFirstNote(workspaceRoot, status)
+      }
       // 读也放进锁里：整文件重写时，基于旧快照写回会覆盖别人的改动。
       const outcome = await mutateProjectFile(workspaceRoot, FILES.notes, (lockedText) => {
         const parsed = lockedText === null ? { schemaVersion: 1, notes: [] } : JSON.parse(lockedText)
@@ -2475,6 +3054,9 @@ function exposeService(ctx, api) {
         if (sub === 'update' || sub === 'delete' || sub === 'toggle') {
           const target = current.find((note) => note.id === body.id)
           if (target === undefined) throw new Error(sub === 'update' ? '便签已被删除，请刷新后再试' : '没有这张项目便签：' + String(body.id))
+          if (sub === 'update' && target.kind === 'goal' && !Number.isInteger(body.expectedVersion)) {
+            throw new Error('编辑目标须提供预期版本，请刷新后再试')
+          }
           if (sub !== 'toggle' && body.expectedVersion !== undefined) {
             const version = Number.isInteger(target.version) ? target.version : 1
             if (Number(body.expectedVersion) !== version) {
@@ -2483,7 +3065,24 @@ function exposeService(ctx, api) {
           }
         }
 
-        if (sub === 'create') {
+        if (sub === 'approve' || sub === 'reject') {
+          // 待审目标与复盘生成的待审约束共用同一套批准/驳回动作。
+          const draft = current.find(n => n.id === body.id && (n.kind === 'goal' || n.kind === 'constraint'))
+          if (!draft || draft.status !== 'draft' || draft.version !== body.expectedVersion) throw new Error('待审便签已更新，请刷新后再试')
+          if (sub === 'approve') {
+            if (!draft.body.trim()) throw new Error('批准前请填好正文')
+            if (draft.kind === 'goal') {
+              if (!draft.criteria.trim()) throw new Error('批准前请填好目标正文和验收条件')
+              if (current.some(n => n.kind === 'goal' && n.status === 'active')) throw new Error('请先完成当前目标')
+            }
+            draft.enabled = true
+          }
+          Object.assign(draft, {
+            status: sub === 'approve' ? (draft.kind === 'goal' ? 'active' : 'approved') : 'rejected',
+            updatedAt: now,
+            version: draft.version + 1,
+          })
+        } else if (sub === 'create') {
           const title = String(body.title ?? '').trim()
           const text = String(body.body ?? '')
           if (title === '') throw new Error('项目便签标题不能为空')
@@ -2493,12 +3092,14 @@ function exposeService(ctx, api) {
             kind: body.kind === 'goal' ? 'goal' : 'constraint',
             title: title,
             body: text,
+            ...(body.kind === 'goal' ? {} : { reason: constraintReason(body.reason) }),
             policy: ['first', 'turn', 'step'].includes(body.policy) ? body.policy : 'first',
             version: 1,
             enabled: true,
             source: 'manual',
+            ...(body.kind === 'goal' ? {status:'draft',criteria:String(body.criteria ?? '')} : {}),
             // 代码引用随便签一起落盘，不再固定空数组。
-            refs: Array.isArray(body.refs) ? body.refs.filter((r) => r !== null && typeof r === 'object') : [],
+            refs: verifiedRefs,
             createdAt: now,
             updatedAt: now,
           }]
@@ -2515,13 +3116,13 @@ function exposeService(ctx, api) {
               throw new Error('引用更新请使用 refsAdd / refsRemove / refsReplace 补丁')
             }
             if (Array.isArray(body.refsRemove)) {
-              const drop = new Set(normalizeRefs(body.refsRemove).map((ref) => ref.path + ':' + ref.line))
-              refs = refs.filter((ref) => !drop.has(ref.path + ':' + ref.line))
+              const drop = new Set(normalizeRefs(body.refsRemove).map(refKey))
+              refs = refs.filter(ref => !drop.has(refKey(ref)))
             }
             if (Array.isArray(body.refsAdd)) {
               const additions = normalizeRefs(body.refsAdd, { limit: Number.MAX_SAFE_INTEGER })
               for (const ref of additions) {
-                if (refs.some((item) => item.path === ref.path && item.line === ref.line)) continue
+                if (refs.some(item => refKey(item) === refKey(ref))) continue
                 if (refs.length >= 50) throw new Error('一张项目便签最多保存 50 条代码引用，请先删掉几条')
                 refs.push(ref)
               }
@@ -2532,7 +3133,7 @@ function exposeService(ctx, api) {
                 if (from === undefined) continue
                 const next = normalizeRefs([patch.to])[0]
                 if (next === undefined) continue
-                const at = refs.findIndex((ref) => ref.path === from.path && ref.line === from.line)
+                const at = refs.findIndex(ref => refKey(ref) === refKey(from))
                 if (at < 0) throw new Error('引用已被其他改动更新，请刷新后再试')
                 const current = refs[at]
                 // 条件更新必须比对完整快照：path + line 没变、但版本/原文/上下文
@@ -2548,11 +3149,13 @@ function exposeService(ctx, api) {
                 refs = refs.map((ref, index) => (index === at ? next : ref))
               }
             }
-            const contentChanged = body.title !== undefined || body.body !== undefined
+            if(note.kind==='goal' && body.criteria!==undefined) note.criteria=String(body.criteria)
+            const contentChanged = body.reason !== undefined || body.criteria!==undefined || body.title !== undefined || body.body !== undefined
             return {
               ...note,
               title: body.title !== undefined ? String(body.title).trim() : note.title,
               body: body.body ?? note.body,
+              ...(note.kind === 'constraint' && body.reason !== undefined ? { reason: constraintReason(body.reason) } : {}),
               refs,
               // 只改引用不该让模型重新收到一遍正文；正文/标题变了才递增版本。
               version: contentChanged ? (Number.isInteger(note.version) ? note.version : 1) + 1 : note.version,

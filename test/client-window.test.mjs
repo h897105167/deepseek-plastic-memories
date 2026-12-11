@@ -31,15 +31,21 @@ const ok = (payload) => Promise.resolve({ ok: true, status: 200, statusText: 'OK
 function mountPanel({ fetch, data, states = [] }) {
   let registration
   let hook = 0
+  let projectHook = null
+  const projectHooks = []
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
     useState: (value) => {
+      if (projectHook !== null) {
+        const slot = projectHooks[projectHook++] ??= { value }
+        return [slot.value, (next) => { slot.value = typeof next === 'function' ? next(slot.value) : next }]
+      }
       const index = hook++
       // Panel 的第 2 个 useState 是 data。
       const initial = index === 1 && data !== undefined ? data : value
       return [initial, (next) => { states.push(typeof next === 'function' ? next(initial) : next) }]
     },
-    useRef: (value) => ({ current: value }),
+    useRef: (value) => projectHook === null ? { current: value } : (projectHooks[projectHook++] ??= { current: value }),
     useEffect: () => {},
     Fragment: 'fragment',
   }
@@ -60,7 +66,14 @@ function mountPanel({ fetch, data, states = [] }) {
   const tree = client.Panel({ ctx: {} })
   // 面板手里没有快照时不画列表页；只为拿 readWindow 的用例就走这条路。
   const page = data === undefined || data === null ? null : elementOf(tree, (node) => node.type && node.type.name === 'GlobalPage')
-  return { client, act: page === null ? null : page.props.act }
+  const projectPage = elementOf(tree, (node) => node.type?.name === 'ProjectPage')
+  const renderProject = () => {
+    assert.ok(projectPage)
+    projectHook = 0
+    try { return projectPage.type(projectPage.props) }
+    finally { projectHook = null }
+  }
+  return { client, act: page === null ? null : page.props.act, renderProject }
 }
 
 /** 在元素树里找第一个符合条件的元素。 */
@@ -389,4 +402,70 @@ test('三个「加载更多」是同一个动作；成员不再在组件里另�
   for (const gone of ['setLoaded', 'loadMembers', 'loadGroupMembers', 'loadMoreProjectNotes', 'loadMoreNotes', "action: 'members'", "subAction: 'page'"]) {
     assert.ok(!SOURCE.includes(gone), '不再出现 ' + gone)
   }
+})
+
+test('待审卡片并列显示完成依据与提案，批准只调用便签路由', async () => {
+  const proposal = '整理下一批记录：' + '不截断的正文'.repeat(28)
+  const criteria = '核对输出的每条记录'
+  const evidence = '上一批的结果逐条核对无误'
+  const draft = { id: 'b', kind: 'goal', title: '下一批', status: 'draft', version: 3, previousId: 'a', criteria,
+    preview: proposal.slice(0, 120), review: { body: proposal, previous: { title: '上一批', evidence } } }
+  const data = { ...pageOf(0, 0, PAGE_SIZE, 'r1'), project: { enabled: true, notes: { total: 2, items: [draft] } } }
+  const calls = [], states = []
+  const active = { ...draft, status: 'active', version: 4, review: undefined }
+  const { renderProject } = mountPanel({ data, states, fetch(path, init) {
+    calls.push({ path, body: init?.body ? JSON.parse(init.body) : null })
+    if (path === '/plastic-memories/project') return ok({ notes: [active] })
+    if (path.startsWith(SNAPSHOT)) return ok({ ...data, project: { ...data.project, notes: { total: 1, items: [active] } } })
+    throw new Error('unexpected request: ' + path)
+  } })
+  const tree = renderProject()
+  const review = elementOf(tree, n => n.props?.style?.gridTemplateColumns?.startsWith('repeat(auto-fit'))
+  assert.ok(review)
+  for (const text of [evidence, proposal, criteria]) assert.ok(elementOf(review, n => n.type === 'pre' && n.children[0] === text))
+  const approve = elementOf(tree, n => n.type?.name === 'Btn' && n.children[0] === '批准')
+  assert.ok(approve && !approve.props.disabled)
+  assert.ok(elementOf(tree, n => n.type?.name === 'Btn' && n.children[0] === '驳回'))
+  approve.props.onClick()
+  await flush()
+  assert.deepEqual(calls.filter(c => !c.path.startsWith(SNAPSHOT)), [{ path: '/plastic-memories/project',
+    body: { action: 'note', subAction: 'approve', session: null, id: 'b', expectedVersion: 3 } }])
+  assert.equal(lastState(states).project.notes.items[0].status, 'active')
+})
+
+test('目标版本冲突保留本地正文与验收条件，不自动重试', async () => {
+  const draft = { id: 'b', kind: 'goal', title: '待审核目标', body: '原草稿正文', criteria: '原验收条件', status: 'draft', version: 3 }
+  const newer = { ...draft, title: '另一窗口标题', body: '另一窗口正文', criteria: '另一窗口验收', version: 4 }
+  const data = { ...pageOf(0, 0, PAGE_SIZE, 'r1'), project: { enabled: true, notes: { total: 1, items: [
+    { ...draft, review: { body: draft.body, previous: null } },
+  ] } } }
+  const calls = []
+  const { renderProject } = mountPanel({ data, fetch(path, init) {
+    assert.equal(path, '/plastic-memories/project', '不能刷新整个窗口而丢弃编辑状态')
+    const payload = JSON.parse(init.body)
+    calls.push(payload)
+    if (payload.subAction === 'get') return ok({ note: calls.length === 1 ? draft : newer })
+    assert.equal(payload.subAction, 'update')
+    return Promise.resolve({ ok: false, status: 409, json: async () => ({ code: 'conflict', message: '便签已被其他改动更新，请刷新后再试' }) })
+  } })
+  const button = (tree, label) => elementOf(tree, n => n.type?.name === 'Btn' && n.children[0] === label)
+  const field = (tree, placeholder) => elementOf(tree, n => n.props?.placeholder === placeholder)
+  button(renderProject(), '编辑').props.onClick()
+  await flush()
+  const edit = renderProject()
+  for (const [name, value] of [['正文', '我的正文尚未保存'], ['验收条件', '我的验收条件尚未保存']]) {
+    assert.equal(field(edit, name).props.disabled, false)
+    field(edit, name).props.onChange({ target: { value } })
+  }
+  button(renderProject(), '保存').props.onClick()
+  await flush()
+  assert.deepEqual(calls.map(c => c.subAction), ['get', 'update', 'get'])
+  const sent = calls[1]
+  assert.deepEqual({ id: sent.id, body: sent.body, criteria: sent.criteria, version: sent.expectedVersion },
+    { id: 'b', body: '我的正文尚未保存', criteria: '我的验收条件尚未保存', version: 3 })
+  const conflicted = renderProject()
+  assert.equal(field(conflicted, '正文').props.value, sent.body)
+  assert.equal(field(conflicted, '验收条件').props.value, sent.criteria)
+  assert.equal(button(conflicted, '已冲突').props.disabled, true)
+  assert.ok(elementOf(conflicted, n => n.children?.some(child => typeof child === 'string' && child.includes(newer.body) && child.includes('你的草稿还在'))))
 })

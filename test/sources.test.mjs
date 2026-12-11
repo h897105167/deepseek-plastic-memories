@@ -1155,21 +1155,12 @@ test('工具覆盖：只关闭（deny），不再注册改写影子', () => {
   }
   const bash = { name: 'bash', description: '运行命令', parameters: {}, execute: () => 'bash' }
   const read = { name: 'read', description: '读取文件', parameters: { type: 'object' }, execute: (input) => ({ input }) }
-  let installedPlugin = null
   const agent = {
     session: { id: 's1' },
     ctx: {
-      plugin(definition) {
-        installedPlugin = definition
-        const scoped = {
-          tools: {
-            restrict(input) { calls.push({ kind: 'restrict', input }); return () => calls.push({ kind: 'unrestrict' }) },
-            register(tool) { calls.push({ kind: 'register', tool }); return () => calls.push({ kind: 'unregister', name: tool.name }) },
-          },
-          effect(fn) { return fn() },
-        }
-        definition.apply(scoped)
-        return { dispose() { calls.push({ kind: 'dispose' }) } }
+      tools: {
+        restrict(input) { calls.push({ kind: 'restrict', input }); return () => calls.push({ kind: 'unrestrict' }) },
+        register(tool) { calls.push({ kind: 'register', tool }); return () => calls.push({ kind: 'unregister', name: tool.name }) },
       },
     },
   }
@@ -1183,12 +1174,11 @@ test('工具覆盖：只关闭（deny），不再注册改写影子', () => {
   assert.equal(calls.length, afterFirst, '同一预设连续刷新不装卸')
   manager.refresh(agent, '')
   assert.equal(calls.length, afterFirst, '空预设不撤掉已生效的 deny')
-  assert.equal(installedPlugin.name, 'plastic-memories-tools')
   assert.deepEqual(calls.find((call) => call.kind === 'restrict').input.deny, ['bash'])
   assert.equal(calls.some((call) => call.kind === 'register'), false, '改写影子已经退役')
   assert.equal(manager.baseTools(agent).length, 2)
   manager.dispose()
-  assert.ok(calls.some((call) => call.kind === 'dispose'))
+  assert.ok(calls.some((call) => call.kind === 'unrestrict'))
 })
 
 test('没有改写时也给原生 AGENTS.md 消息补区间，实发视图能逐节定位', () => {

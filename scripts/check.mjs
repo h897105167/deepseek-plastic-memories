@@ -31,9 +31,11 @@ const files = walk(root)
 const jsFiles = files.filter((path) => /\.(mjs|js)$/.test(path))
 
 for (const file of jsFiles) {
-  const result = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' })
+  // Some hosts disallow child-process pipes. Keep syntax diagnostics on the inherited terminal.
+  const result = spawnSync(process.execPath, ['--check', file], { stdio: 'inherit' })
   if (result.status !== 0) {
-    failures.push('syntax: ' + relative(root, file) + '\n' + (result.stderr || '').split('\n').slice(0, 5).join('\n'))
+    const detail = result.error?.message ?? result.signal ?? ('exit ' + result.status)
+    failures.push('syntax: ' + relative(root, file) + ' (' + detail + ')')
   }
 }
 notes.push('parsed ' + jsFiles.length + ' JavaScript files')
@@ -65,8 +67,9 @@ guard('previewPayload', 'one compiled payload per request')
 guard('commitDelivery', 'delivery is recorded only after the payload is admitted')
 // 自动生成已按用户要求移除：generation 只保留面板里的手动入口，任何轮次钩子
 // 都不许再自动入队。
-if (index.includes("ctx.on('agent/turn-stopping'")) {
-  failures.push('index.mjs must not wire automatic generation to agent/turn-stopping')
+const stoppingHook = index.match(/ctx\.on\('agent\/turn-stopping'[\s\S]*?\}\), 'plastic-memories: goal review'/)?.[0]
+if (!stoppingHook || stoppingHook.includes('generator.submit') || !stoppingHook.includes('goalTurns.get')) {
+  failures.push('turn-stopping must review delivered goals only, never enqueue generic notes')
 }
 guard('createSkillGate', 'skills are gated per agent')
 guard('createGenerator', 'background generation is wired')
